@@ -22,10 +22,9 @@ use crate::i18n::I18n;
 use crate::install::cleanup_legacy_dlls;
 use crate::platform;
 use crate::platform::restore_backup;
-use crate::sfx;
-
 #[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+use crate::platform::CREATE_NO_WINDOW;
+use crate::sfx;
 
 const WINDOW_WIDTH: f64 = 660.0;
 const WINDOW_HEIGHT: f64 = 480.0;
@@ -158,7 +157,7 @@ pub fn run_gui() {
     apply_window_style(&window);
 
     #[cfg(target_os = "windows")]
-    let hwnd = window.hwnd() as isize;
+    let hwnd = window.hwnd();
     #[cfg(not(target_os = "windows"))]
     let hwnd = 0isize;
 
@@ -170,14 +169,13 @@ pub fn run_gui() {
     #[cfg(target_os = "windows")]
     let mut web_context = {
         // 绝不能传 None：wry 会回退到默认 UDF，即 Setup.exe 旁边的 EBWebView。
-        let Some(dir) = platform::create_webview_run_dir() else {
+        let Some((dir, run_id)) = platform::create_webview_run_dir() else {
             show_fatal_and_exit("无法创建临时 WebView 数据目录，无法初始化 WebView。", hwnd)
         };
-        let Some(run_id) = dir.file_name().and_then(|name| name.to_str()) else {
-            show_fatal_and_exit("临时 WebView 数据目录名无效。", hwnd)
-        };
-        if let Err(e) = platform::spawn_webview_cache_cleanup(run_id) {
-            show_fatal_and_exit(&format!("无法启动缓存清理进程：{e}"), hwnd);
+        // 在 build() 之前 spawn：此时父进程必然存活，清理进程能拿到有效的进程句柄。
+        // 清理是 best-effort：spawn 失败只意味着临时目录残留，不应阻止安装。
+        if let Err(e) = platform::spawn_webview_cache_cleanup(&run_id) {
+            let _ = e;
         }
         WebContext::new(Some(dir))
     };

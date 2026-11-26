@@ -110,24 +110,38 @@ const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// `CREATE_NO_WINDOW`，避免清理进程闪出控制台窗口。
 #[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// 为本次 GUI 运行创建唯一的临时 UDF。
+/// 只接受 `<pid>-<nanos>` 形式的 `run_id`，防止路径逃逸。
+#[cfg(target_os = "windows")]
+fn valid_run_id(id: &str) -> bool {
+    let Some((pid, nanos)) = id.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !nanos.is_empty()
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 为本次 GUI 运行创建唯一的临时 UDF，并一并返回传给清理进程的 `run_id`。
 /// 形如 `%LOCALAPPDATA%\Taix\InstallerWebView\<pid>-<nanos>`，不同实例互不干扰。
 #[cfg(target_os = "windows")]
-pub(crate) fn create_webview_run_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn create_webview_run_dir() -> Option<(std::path::PathBuf, String)> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let root = dirs::data_local_dir()?
         .join("Taix")
         .join("InstallerWebView");
+    // 时钟早于 UNIX_EPOCH 时放弃，绝不回退到 0（会与 PID 复用一起造成目录重名）。
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = root.join(format!("{}-{}", std::process::id(), nanos));
+        .ok()?
+        .as_nanos();
+    let run_id = format!("{}-{nanos}", std::process::id());
+    let dir = root.join(&run_id);
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    Some((dir, run_id))
 }
 
 /// GUI 启动时启动独立清理进程；父进程退出后立即删除本次运行的临时 UDF。
@@ -151,7 +165,7 @@ pub(crate) fn spawn_webview_cache_cleanup(run_id: &str) -> std::io::Result<()> {
 
 /// `--cleanup-webview-cache <parent_pid> <run_id>` 的实际执行体。
 ///
-/// 只接受 `<pid>-<nanos>` 形式的 run_id 并拼回固定根目录，不接受任意路径；
+/// 只接受 `<pid>-<nanos>` 形式的 `run_id` 并拼回固定根目录，不接受任意路径；
 /// 等父进程退出后删除本次运行唯一的 UDF，不会接触其它实例的数据。
 #[cfg(target_os = "windows")]
 pub(crate) fn run_webview_cache_cleanup(parent_pid: u32, run_id: &str) {
@@ -161,16 +175,6 @@ pub(crate) fn run_webview_cache_cleanup(parent_pid: u32, run_id: &str) {
     use ::windows::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
-
-    fn valid_run_id(id: &str) -> bool {
-        let Some((pid, nanos)) = id.split_once('-') else {
-            return false;
-        };
-        !pid.is_empty()
-            && pid.bytes().all(|b| b.is_ascii_digit())
-            && !nanos.is_empty()
-            && nanos.bytes().all(|b| b.is_ascii_digit())
-    }
 
     fn is_reparse(path: &std::path::Path) -> bool {
         std::fs::symlink_metadata(path).map_or(true, |m| {
@@ -200,6 +204,7 @@ pub(crate) fn run_webview_cache_cleanup(parent_pid: u32, run_id: &str) {
         return;
     }
 
+    // fail-closed：元数据读取失败也按 reparse 处理并跳过，绝不递归删除可疑目录。
     if is_reparse(&dir) {
         return;
     }
@@ -262,4 +267,24 @@ pub fn detect_install_dir() -> PathBuf {
     }
 
     default
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::valid_run_id;
+
+    #[test]
+    fn run_id_accepts_pid_and_nanos() {
+        assert!(valid_run_id("123-456"));
+        assert!(valid_run_id("4294967295-18446744073709551615"));
+    }
+
+    #[test]
+    fn run_id_rejects_path_traversal_and_malformed_ids() {
+        for id in [
+            "", "-456", "123-", "1-2-3", "../x-1", "1/2-3", "1a-2", "1-２", // 非 ASCII 数字
+        ] {
+            assert!(!valid_run_id(id), "should reject {id:?}");
+        }
+    }
 }
