@@ -14,6 +14,8 @@ use tao::window::WindowBuilder;
 use tao::window::Icon;
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
+#[cfg(target_os = "windows")]
+use wry::WebContext;
 use wry::WebViewBuilder;
 
 use crate::platform;
@@ -92,6 +94,28 @@ fn load_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, w, h).ok()
 }
 
+/// GUI 子系统没有控制台，panic=abort 也不会展开；初始化失败必须显式告知用户。
+fn show_fatal_and_exit(msg: &str, hwnd: isize) -> ! {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+        unsafe {
+            let _ = MessageBoxW(
+                Some(HWND(hwnd as *mut std::ffi::c_void)),
+                &windows::core::HSTRING::from(msg),
+                &windows::core::HSTRING::from("Taix 安装程序"),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    eprintln!("{msg}");
+
+    std::process::exit(1)
+}
+
 pub fn run_gui() {
     let event_loop: EventLoop<InstEvent> =
         EventLoopBuilder::<InstEvent>::with_user_event().build();
@@ -132,7 +156,28 @@ pub fn run_gui() {
 
     let worker_running = Arc::new(AtomicBool::new(false));
 
-    let webview = WebViewBuilder::new()
+    // WebView2 默认把用户数据文件夹建在 Setup.exe 同目录（*.WebView2\EBWebView）：
+    // 只读目录会导致启动失败，且会在下载目录留下永不清理的残留。显式指向可写的 LOCALAPPDATA。
+    #[cfg(target_os = "windows")]
+    let mut web_context = {
+        // 绝不能传 None：wry 会回退到默认 UDF，即 Setup.exe 旁边的 EBWebView。
+        let dir = match dirs::data_local_dir() {
+            Some(p) => p.join("Taix").join("InstallerWebView"),
+            None => show_fatal_and_exit("无法定位本地应用数据目录，无法初始化 WebView。", hwnd),
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            show_fatal_and_exit(&format!("无法创建 WebView 数据目录：{}", e), hwnd);
+        }
+        WebContext::new(Some(dir))
+    };
+
+    // wry 0.48 的 with_web_context 是关联构造函数，不是可链式调用的方法
+    #[cfg(target_os = "windows")]
+    let builder = WebViewBuilder::with_web_context(&mut web_context);
+    #[cfg(not(target_os = "windows"))]
+    let builder = WebViewBuilder::new();
+
+    let webview = builder
         .with_background_color((247, 247, 250, 255))
         .with_html(frontend_html())
         .with_navigation_handler(|uri| {
@@ -170,9 +215,18 @@ pub fn run_gui() {
             }
         })
         .build(&window)
-        .expect("Failed to create webview");
+        .unwrap_or_else(|e| {
+            show_fatal_and_exit(&format!(
+                "无法初始化安装界面：{}\n请确认 WebView2 Runtime 可用或数据目录未被占用。",
+                e
+            ), hwnd)
+        });
 
     event_loop.run(move |event, _target, control_flow| {
+        // 强制 move 捕获，保证 WebContext 与 WebView 同寿命（wry 要求）
+        #[cfg(target_os = "windows")]
+        let _keep_web_context = &web_context;
+
         *control_flow = ControlFlow::Wait;
 
         match event {
