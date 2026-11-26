@@ -112,6 +112,16 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 #[cfg(target_os = "windows")]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 安装器 `WebView` 临时缓存根目录；生产者与清理方共用，避免路径约定漂移。
+#[cfg(target_os = "windows")]
+fn webview_cache_root() -> Option<std::path::PathBuf> {
+    Some(
+        dirs::data_local_dir()?
+            .join("Taix")
+            .join("InstallerWebView"),
+    )
+}
+
 /// 只接受 `<pid>-<nanos>` 形式的 `run_id`，防止路径逃逸。
 #[cfg(target_os = "windows")]
 fn valid_run_id(id: &str) -> bool {
@@ -130,9 +140,7 @@ fn valid_run_id(id: &str) -> bool {
 pub(crate) fn create_webview_run_dir() -> Option<(std::path::PathBuf, String)> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let root = dirs::data_local_dir()?
-        .join("Taix")
-        .join("InstallerWebView");
+    let root = webview_cache_root()?;
     // 时钟早于 UNIX_EPOCH 时放弃，绝不回退到 0（会与 PID 复用一起造成目录重名）。
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -185,10 +193,10 @@ pub(crate) fn run_webview_cache_cleanup(parent_pid: u32, run_id: &str) {
     if !valid_run_id(run_id) {
         return;
     }
-    let Some(root) = dirs::data_local_dir() else {
+    let Some(root) = webview_cache_root() else {
         return;
     };
-    let dir = root.join("Taix").join("InstallerWebView").join(run_id);
+    let dir = root.join(run_id);
 
     // SAFETY: 任意 u32 PID 都安全——OpenProcess 失败即放弃；只等待进程句柄，
     // 无限等待直到父进程退出；句柄只关闭一次。

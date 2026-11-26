@@ -172,8 +172,9 @@ pub fn run_gui() {
         let Some((dir, run_id)) = platform::create_webview_run_dir() else {
             show_fatal_and_exit("无法创建临时 WebView 数据目录，无法初始化 WebView。", hwnd)
         };
-        // 在 build() 之前 spawn：此时父进程必然存活，清理进程能拿到有效的进程句柄。
-        // 清理是 best-effort：spawn 失败只意味着临时目录残留，不应阻止安装。
+        // 在 build() 之前 spawn，让子进程尽量在父进程存活时拿到进程句柄；
+        // 若父进程随后快速退出导致句柄获取失败，则跳过清理（best-effort，不再重试/补删）。
+        // spawn 失败同样只意味着临时目录残留，不应阻止安装。
         if let Err(e) = platform::spawn_webview_cache_cleanup(&run_id) {
             let _ = e;
         }

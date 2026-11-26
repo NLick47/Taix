@@ -2,10 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
-use super::Platform;
-
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
+use super::{Platform, CREATE_NO_WINDOW};
 
 fn silent_cmd(program: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
