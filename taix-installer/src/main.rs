@@ -14,6 +14,18 @@ use platform::read_install_location;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // 内部使用：卸载时由独立清理进程调用，等待安装器退出后删除 WebView 缓存。
+    #[cfg(target_os = "windows")]
+    if let Some(pos) = args.iter().position(|a| a == platform::CLEANUP_ARG) {
+        if let (Some(pid), Some(run_id)) = (
+            args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()),
+            args.get(pos + 2),
+        ) {
+            platform::run_webview_cache_cleanup(pid, run_id);
+        }
+        return;
+    }
+
     // 命令行参数解析
     // 无参数            → 图形界面 (wry)
     // /cli 或 --cli     → CLI 交互模式

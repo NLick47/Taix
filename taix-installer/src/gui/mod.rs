@@ -8,21 +8,21 @@ use std::os::windows::process::CommandExt;
 use anyhow::Result;
 use image::GenericImageView;
 use serde::Deserialize;
-use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use tao::event::WindowEvent;
-use tao::window::WindowBuilder;
-use tao::window::Icon;
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
+use tao::window::Icon;
+use tao::window::WindowBuilder;
 #[cfg(target_os = "windows")]
 use wry::WebContext;
 use wry::WebViewBuilder;
 
+use crate::i18n::I18n;
+use crate::install::cleanup_legacy_dlls;
 use crate::platform;
 use crate::platform::restore_backup;
 use crate::sfx;
-use crate::i18n::I18n;
-use crate::install::cleanup_legacy_dlls;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -32,7 +32,11 @@ const WINDOW_HEIGHT: f64 = 480.0;
 
 #[derive(Debug)]
 enum InstEvent {
-    Progress { step: u32, total: u32, message: String },
+    Progress {
+        step: u32,
+        total: u32,
+        message: String,
+    },
     StatusText(String),
     Extracting,
     Complete(String),
@@ -96,11 +100,16 @@ fn load_icon() -> Option<Icon> {
 
 /// GUI 子系统没有控制台，panic=abort 也不会展开；初始化失败必须显式告知用户。
 fn show_fatal_and_exit(msg: &str, hwnd: isize) -> ! {
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd;
+
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
+        // SAFETY: hwnd 由 WindowExtWindows::hwnd() 转成指针大小整数再转回，HSTRING 临时值
+        // 的生命周期覆盖本次调用；MessageBoxW 只在调用期间使用这些参数。
         unsafe {
             let _ = MessageBoxW(
                 Some(HWND(hwnd as *mut std::ffi::c_void)),
@@ -117,8 +126,7 @@ fn show_fatal_and_exit(msg: &str, hwnd: isize) -> ! {
 }
 
 pub fn run_gui() {
-    let event_loop: EventLoop<InstEvent> =
-        EventLoopBuilder::<InstEvent>::with_user_event().build();
+    let event_loop: EventLoop<InstEvent> = EventLoopBuilder::<InstEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
@@ -128,7 +136,7 @@ pub fn run_gui() {
         .with_decorations(true)
         .with_window_icon(load_icon())
         .build(&event_loop)
-        .expect("Failed to create window");
+        .unwrap_or_else(|e| show_fatal_and_exit(&format!("无法创建安装窗口：{e}"), 0));
 
     // 居中窗口（需要考虑 scale_factor）
     if let Some(monitor) = window.primary_monitor() {
@@ -157,19 +165,25 @@ pub fn run_gui() {
     let worker_running = Arc::new(AtomicBool::new(false));
 
     // WebView2 默认把用户数据文件夹建在 Setup.exe 同目录（*.WebView2\EBWebView）：
-    // 只读目录会导致启动失败，且会在下载目录留下永不清理的残留。显式指向可写的 LOCALAPPDATA。
+    // 只读目录会导致启动失败，且会在下载目录留下永不清理的残留。
+    // 改为本次运行唯一的临时 UDF，并由独立进程在退出时删除，不留下持久缓存。
     #[cfg(target_os = "windows")]
     let mut web_context = {
         // 绝不能传 None：wry 会回退到默认 UDF，即 Setup.exe 旁边的 EBWebView。
-        let dir = match dirs::data_local_dir() {
-            Some(p) => p.join("Taix").join("InstallerWebView"),
-            None => show_fatal_and_exit("无法定位本地应用数据目录，无法初始化 WebView。", hwnd),
+        let Some(dir) = platform::create_webview_run_dir() else {
+            show_fatal_and_exit("无法创建临时 WebView 数据目录，无法初始化 WebView。", hwnd)
         };
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            show_fatal_and_exit(&format!("无法创建 WebView 数据目录：{}", e), hwnd);
+        let Some(run_id) = dir.file_name().and_then(|name| name.to_str()) else {
+            show_fatal_and_exit("临时 WebView 数据目录名无效。", hwnd)
+        };
+        if let Err(e) = platform::spawn_webview_cache_cleanup(run_id) {
+            show_fatal_and_exit(&format!("无法启动缓存清理进程：{e}"), hwnd);
         }
         WebContext::new(Some(dir))
     };
+
+    // Windows 上 wry 在 build 时读取 data_directory；WebContext 无需比 WebView 活得久。
+    // （wry 的保活警告针对 macOS 自定义协议，本程序不使用。）
 
     // wry 0.48 的 with_web_context 是关联构造函数，不是可链式调用的方法
     #[cfg(target_os = "windows")]
@@ -216,17 +230,15 @@ pub fn run_gui() {
         })
         .build(&window)
         .unwrap_or_else(|e| {
-            show_fatal_and_exit(&format!(
-                "无法初始化安装界面：{}\n请确认 WebView2 Runtime 可用或数据目录未被占用。",
-                e
-            ), hwnd)
+            show_fatal_and_exit(
+                &format!(
+                    "无法初始化安装界面：{e}\n请确认 WebView2 Runtime 可用或数据目录未被占用。"
+                ),
+                hwnd,
+            )
         });
 
     event_loop.run(move |event, _target, control_flow| {
-        // 强制 move 捕获，保证 WebContext 与 WebView 同寿命（wry 要求）
-        #[cfg(target_os = "windows")]
-        let _keep_web_context = &web_context;
-
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -253,27 +265,27 @@ pub fn run_gui() {
                 InstEvent::WorkerDone => {
                     worker_running.store(false, Ordering::SeqCst);
                 }
-                InstEvent::Progress { step, total, message } => {
+                InstEvent::Progress {
+                    step,
+                    total,
+                    message,
+                } => {
                     let json = serde_json::json!({
                         "type": "progress",
                         "step": step,
                         "total": total,
                         "message": message
                     });
-                    let _ = webview.evaluate_script(&format!(
-                        "window.onRustMessage({})",
-                        json.to_string()
-                    ));
+                    let _ = webview
+                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
                 }
                 InstEvent::StatusText(msg) => {
                     let json = serde_json::json!({
                         "type": "status_text",
                         "message": msg
                     });
-                    let _ = webview.evaluate_script(&format!(
-                        "window.onRustMessage({})",
-                        json.to_string()
-                    ));
+                    let _ = webview
+                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
                 }
                 InstEvent::Extracting => {
                     let _ = webview.evaluate_script(
@@ -285,20 +297,16 @@ pub fn run_gui() {
                         "type": "complete",
                         "message": msg
                     });
-                    let _ = webview.evaluate_script(&format!(
-                        "window.onRustMessage({})",
-                        json.to_string()
-                    ));
+                    let _ = webview
+                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
                 }
                 InstEvent::Error(msg) => {
                     let json = serde_json::json!({
                         "type": "error",
                         "message": msg
                     });
-                    let _ = webview.evaluate_script(&format!(
-                        "window.onRustMessage({})",
-                        json.to_string()
-                    ));
+                    let _ = webview
+                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
                 }
                 InstEvent::StatusResponse {
                     has_payload,
@@ -311,20 +319,16 @@ pub fn run_gui() {
                         "existing_install": existing_install,
                         "default_dir": default_dir
                     });
-                    let _ = webview.evaluate_script(&format!(
-                        "window.onRustMessage({})",
-                        json.to_string()
-                    ));
+                    let _ = webview
+                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
                 }
                 InstEvent::DirSelected(path) => {
                     let json = serde_json::json!({
                         "type": "dir_selected",
                         "path": path
                     });
-                    let _ = webview.evaluate_script(&format!(
-                        "window.onRustMessage({})",
-                        json.to_string()
-                    ));
+                    let _ = webview
+                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
                 }
             },
             _ => {}
@@ -343,8 +347,8 @@ fn handle_ipc(
     match msg.cmd.as_str() {
         "get_status" => {
             let has_payload = sfx::has_payload();
-            let existing_install = platform::read_install_location()
-                .map(|p| p.to_string_lossy().to_string());
+            let existing_install =
+                platform::read_install_location().map(|p| p.to_string_lossy().to_string());
             let default_dir = <() as platform::Platform>::default_install_dir()
                 .to_string_lossy()
                 .to_string();
@@ -414,8 +418,12 @@ fn handle_ipc(
                 }
             }
         }
-        "close" => { let _ = proxy.send_event(InstEvent::Close); }
-        "force_close" => { let _ = proxy.send_event(InstEvent::Close); }
+        "close" => {
+            let _ = proxy.send_event(InstEvent::Close);
+        }
+        "force_close" => {
+            let _ = proxy.send_event(InstEvent::Close);
+        }
         _ => {}
     }
 }
@@ -464,7 +472,10 @@ fn run_install_with_progress(
             retries += 1;
         }
         if <() as platform::Platform>::is_process_running(proc_name) {
-            return Err(anyhow::anyhow!("{}", i18n.err_cannot_stop_process(proc_name)));
+            return Err(anyhow::anyhow!(
+                "{}",
+                i18n.err_cannot_stop_process(proc_name)
+            ));
         }
     }
 
@@ -542,7 +553,10 @@ fn run_update_with_progress(
             retries += 1;
         }
         if <() as platform::Platform>::is_process_running(proc_name) {
-            return Err(anyhow::anyhow!("{}", i18n.err_cannot_stop_process(proc_name)));
+            return Err(anyhow::anyhow!(
+                "{}",
+                i18n.err_cannot_stop_process(proc_name)
+            ));
         }
     }
 
@@ -572,7 +586,12 @@ fn run_update_with_progress(
     let _ = cleanup_legacy_dlls(&install_dir);
 
     progress(4, 5, i18n.step_verify(), proxy);
-    let critical_files = ["Taix.exe", "taix-shell.exe", "taix-server.exe", "taix-monitor-windows.exe"];
+    let critical_files = [
+        "Taix.exe",
+        "taix-shell.exe",
+        "taix-server.exe",
+        "taix-monitor-windows.exe",
+    ];
     for file in &critical_files {
         if !install_dir.join(file).exists() {
             let _ = proxy.send_event(InstEvent::StatusText(i18n.msg_restore_backup().to_string()));
@@ -681,13 +700,15 @@ fn run_uninstall_with_progress(
 fn browse_folder(default: &str, hwnd: isize) -> Option<String> {
     #[allow(non_snake_case)]
     unsafe {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, CoCreateInstance, CLSCTX_INPROC_SERVER};
-        use windows::Win32::UI::Shell::{
-            IFileDialog, IShellItem, FOS_PICKFOLDERS, FOS_PATHMUSTEXIST,
-            SIGDN_FILESYSPATH, SHCreateItemFromParsingName,
-        };
-        use windows::Win32::Foundation::HWND;
         use windows::core::HSTRING;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            IFileDialog, IShellItem, SHCreateItemFromParsingName, FOS_PATHMUSTEXIST,
+            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
 
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
@@ -698,13 +719,14 @@ fn browse_folder(default: &str, hwnd: isize) -> Option<String> {
         )
         .ok()?;
 
-        dialog.SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST).ok()?;
+        dialog
+            .SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)
+            .ok()?;
 
         if !default.is_empty() {
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
-                &HSTRING::from(default),
-                None,
-            ) {
+            if let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(default), None)
+            {
                 let _ = dialog.SetFolder(&item);
             }
         }
