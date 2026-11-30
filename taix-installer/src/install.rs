@@ -1,7 +1,9 @@
 use anyhow::{bail, Result};
 use std::path::PathBuf;
 
-use crate::platform::{Platform, PROCESSES, TASK_NAME, save_install_location, remove_install_location};
+use crate::platform::{
+    remove_install_location, save_install_location, Platform, PROCESSES, TASK_NAME,
+};
 use crate::sfx;
 use crate::ui::cli;
 
@@ -165,13 +167,16 @@ pub fn run_uninstall(install_dir: Option<PathBuf>, _silent: bool) -> Result<()> 
 pub fn cleanup_legacy_dlls(dest: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let legacy_dlls = ["libSkiaSharp.dll", "libHarfBuzzSharp.dll", "av_libglesv2.dll"];
+        let legacy_dlls = [
+            "libSkiaSharp.dll",
+            "libHarfBuzzSharp.dll",
+            "av_libglesv2.dll",
+        ];
         for dll in legacy_dlls {
             let path = dest.join(dll);
             if path.exists() {
-                std::fs::remove_file(&path).map_err(|e| {
-                    anyhow::anyhow!("删除 {} 失败: {}", path.display(), e)
-                })?;
+                std::fs::remove_file(&path)
+                    .map_err(|e| anyhow::anyhow!("删除 {} 失败: {}", path.display(), e))?;
             }
         }
     }
