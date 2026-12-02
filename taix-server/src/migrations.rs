@@ -176,29 +176,26 @@ ANALYZE;
 "#;
 
 /// 是否有待执行的迁移步骤（用于决定是否备份旧库）
-pub(crate) async fn has_pending_migrations(pool: &SqlitePool) -> bool {
-    let table_exists: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_migrations'"
-    )
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None);
+pub(crate) async fn has_pending_migrations(pool: &SqlitePool) -> anyhow::Result<bool> {
+    let table_exists: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_migrations'")
+            .fetch_optional(pool)
+            .await?;
 
     if table_exists.is_none() {
-        return true; // 全新数据库，需要执行迁移
+        return Ok(true); // 全新数据库，需要执行迁移
     }
 
     for step in MIGRATION_STEPS {
         let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM _migrations WHERE step = ?")
             .bind(step)
             .fetch_optional(pool)
-            .await
-            .unwrap_or(None);
+            .await?;
         if row.is_none() {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// 执行全部迁移步骤（单事务，任一失败整体回滚）
