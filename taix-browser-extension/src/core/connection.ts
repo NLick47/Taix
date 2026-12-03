@@ -14,6 +14,7 @@ export class Connection {
   private ws: WebSocket | null = null;
   private isConnected: boolean = false;
   private isSleep: boolean = false;
+  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private callbacks: ConnectionCallbacks;
 
   constructor(callbacks: ConnectionCallbacks) {
@@ -21,6 +22,8 @@ export class Connection {
   }
 
   connect(): void {
+    this.stopKeepAlive();
+
     // 先清理旧连接，防止旧 WebSocket 的回调干扰新连接
     if (this.ws) {
       try {
@@ -43,6 +46,7 @@ export class Connection {
 
     this.ws.onopen = () => {
       this.isConnected = true;
+      this.startKeepAlive();
       console.log('[Taix] WebSocket 已连接');
       this.callbacks.onConnected();
     };
@@ -62,6 +66,7 @@ export class Connection {
     };
 
     this.ws.onclose = () => {
+      this.stopKeepAlive();
       const wasConnected = this.isConnected;
       this.isConnected = false;
       if (wasConnected) {
@@ -77,6 +82,7 @@ export class Connection {
   }
 
   disconnect(): void {
+    this.stopKeepAlive();
     if (this.ws) {
       try {
         this.ws.onopen = null;
@@ -92,6 +98,24 @@ export class Connection {
     this.isConnected = false;
   }
 
+  private startKeepAlive(): void {
+    this.stopKeepAlive();
+    this.keepAliveTimer = setInterval(() => {
+      if (this.isOpen()) {
+        this.send('ping');
+      } else {
+        this.stopKeepAlive();
+      }
+    }, CONFIG.WS_KEEPALIVE_MS);
+  }
+
+  private stopKeepAlive(): void {
+    if (this.keepAliveTimer !== null) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+
   send(data: string): boolean {
     if (!this.isConnected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
@@ -102,6 +126,10 @@ export class Connection {
     } catch {
       return false;
     }
+  }
+
+  isOpen(): boolean {
+    return this.isConnected && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
   getStatus(): ConnectionStatus {
