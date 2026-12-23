@@ -1,5 +1,5 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 use tracing::{debug, info};
 
@@ -365,7 +365,7 @@ impl DataService {
     }
 
     pub async fn clear_app_data(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         app_id: i64,
         month: Option<NaiveDate>,
         tz_id: &str,
@@ -385,7 +385,7 @@ impl DataService {
             .bind(app_id)
             .bind(utc_start)
             .bind(utc_end)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
 
             // 按月删除 HoursLogModels：先把本地月份范围转 UTC，再删除
@@ -399,17 +399,17 @@ impl DataService {
             .bind(app_id)
             .bind(utc_start)
             .bind(utc_end)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         } else {
             sqlx::query("DELETE FROM DailyLogModels WHERE AppModelID = ?")
                 .bind(app_id)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
 
             sqlx::query("DELETE FROM HoursLogModels WHERE AppModelID = ?")
                 .bind(app_id)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
         }
 
@@ -419,14 +419,14 @@ impl DataService {
         )
         .bind(app_id)
         .bind(app_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
 
         Ok(())
     }
 
     pub async fn clear_range(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         start: NaiveDate,
         end: NaiveDate,
         tz_id: &str,
@@ -438,7 +438,7 @@ impl DataService {
         sqlx::query("DELETE FROM DailyLogModels WHERE Date >= ? AND Date <= ?")
             .bind(utc_start)
             .bind(utc_end)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
 
         let s = tz_date_to_utc_range(start, &tz);
@@ -447,7 +447,7 @@ impl DataService {
         sqlx::query("DELETE FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ?")
             .bind(utc_start)
             .bind(utc_end)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
 
         // 重算所有 App 的 TotalTime，避免按日期范围清除后总计虚高
@@ -461,18 +461,16 @@ impl DataService {
             GROUP BY a.ID
             "#,
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
-        let mut tx = pool.begin().await?;
         for (app_id, new_total) in totals {
             sqlx::query("UPDATE AppModels SET TotalTime = ? WHERE ID = ?")
                 .bind(new_total)
                 .bind(app_id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
-        tx.commit().await?;
 
         Ok(())
     }

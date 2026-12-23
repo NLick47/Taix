@@ -6,12 +6,11 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use routes::web_sentry::SentryState;
-use services::category::CategoryService;
 use services::config::ConfigService;
 use services::web_data::WebDataService;
 use taix_server::{
-    constants, create_app, db, parse_data_dir, parse_server_addr, pipe, plugins, routes,
-    services, single_instance, utils, websocket_manager,
+    constants, create_app, db, db_writer, parse_data_dir, parse_server_addr, pipe, plugins,
+    routes, services, single_instance, utils, websocket_manager,
 };
 
 #[tokio::main]
@@ -82,6 +81,8 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
         utils::host_timezone().name(),
     ).await?;
 
+    let writer = db_writer::DbWriter::start(pool.clone()).await?;
+
     let config_service = Arc::new(ConfigService::new(&data_dir));
 
     // 读取初始配置，决定 WebSocket 是否启动
@@ -97,7 +98,7 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
 
     let (tx, _rx) = broadcast::channel(constants::BROADCAST_CHANNEL_CAPACITY);
     let sentry_state = Arc::new(SentryState {
-        pool: pool.clone(),
+        writer: writer.clone(),
         is_sleep: tokio::sync::RwLock::new(false),
         tx,
         web_favicons_dir,
@@ -110,6 +111,7 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
 
     let app = create_app(
         pool.clone(),
+        writer.clone(),
         config_service.clone(),
         web_enabled_tx.clone(),
         plugin_state.clone(),
@@ -132,6 +134,7 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
     tokio::spawn(pipe::start(
         sentry_state,
         pool.clone(),
+        writer.clone(),
         plugin_state.clone(),
     ));
 
@@ -141,15 +144,15 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
     ));
 
     tokio::spawn(services::app_timer::AppTimerService::run_cleanup_task(
-        pool.clone(),
+        writer.clone(),
         config_service.clone(),
     ));
 
-    let startup_pool = pool.clone();
+    let startup_writer = writer.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
-        match CategoryService::apply_directory_match(&startup_pool, None).await {
+        match startup_writer.apply_directory_match(None).await {
             Ok(count) => {
                 if count > 0 {
                     tracing::info!("Startup directory match: {} apps re-categorized", count);

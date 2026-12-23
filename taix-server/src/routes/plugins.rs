@@ -11,6 +11,7 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::db_writer::WriteHandle;
 use crate::error::AppError;
 use crate::plugins::manifest;
 use crate::plugins::service;
@@ -296,7 +297,7 @@ struct UpsertRecordRequest {
 
 async fn upsert_record(
     Path(id): Path<String>,
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Extension(state): Extension<Arc<PluginState>>,
     Json(req): Json<UpsertRecordRequest>,
 ) -> Json<ApiResponse<Value>> {
@@ -313,7 +314,7 @@ async fn upsert_record(
         });
     }
 
-    match service::upsert_record(&pool, &id, &key, &req.value).await {
+    match writer.upsert_plugin_record(&id, &key, &req.value).await {
         Ok(()) => ok_empty(),
         Err(e) => err(e),
     }

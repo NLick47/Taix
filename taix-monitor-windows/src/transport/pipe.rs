@@ -28,16 +28,14 @@ impl NamedPipeTransport {
         Ok(())
     }
 
-    pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
+    pub fn send_all(&mut self, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
-        self.writer
+        let writer = self
+            .writer
             .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Not connected"))?
-            .write_all(data)?;
-        self.writer
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Not connected"))?
-            .flush()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Not connected"))?;
+        writer.write_all(data)?;
+        writer.flush()
     }
 
     pub fn disconnect(&mut self) {

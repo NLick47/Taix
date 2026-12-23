@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::sync::atomic::Ordering;
 
 use crate::constants;
@@ -179,7 +179,7 @@ pub struct PluginRecordRow {
 }
 
 pub async fn upsert_record(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     plugin_id: &str,
     key: &str,
     value: &Value,
@@ -200,11 +200,11 @@ pub async fn upsert_record(
     .bind(key)
     .bind(value_json)
     .bind(now_rfc3339())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     // 写后即裁：上限必须随时成立，不能等每天的维护任务
-    if let Ok(trimmed) = trim_records_for(pool, plugin_id).await {
+    if let Ok(trimmed) = trim_records_for(&mut *conn, plugin_id).await {
         if trimmed > 0 {
             tracing::debug!(
                 target: "taix_server::plugins",
@@ -266,7 +266,7 @@ pub async fn get_records(
 /// 每插件只保留最新 N 个 key，超出删最旧。
 /// 刻意不按时间清：插件持久状态不能随统计保留期消失。
 /// 同一秒内时间戳并列时用 rowid 兜底，保证淘汰顺序确定
-pub async fn trim_records_for(pool: &SqlitePool, plugin_id: &str) -> Result<u64, sqlx::Error> {
+pub async fn trim_records_for(conn: &mut SqliteConnection, plugin_id: &str) -> Result<u64, AppError> {
     let result = sqlx::query(
         r#"
         DELETE FROM PluginRecords
@@ -280,19 +280,19 @@ pub async fn trim_records_for(pool: &SqlitePool, plugin_id: &str) -> Result<u64,
     )
     .bind(plugin_id)
     .bind(constants::PLUGIN_RECORDS_MAX_PER_PLUGIN)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(result.rows_affected())
 }
 
-pub async fn trim_records(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+pub async fn trim_records(conn: &mut SqliteConnection) -> Result<u64, AppError> {
     let owners: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT PluginID FROM PluginRecords")
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
     let mut deleted = 0u64;
     for (plugin_id,) in owners {
-        deleted += trim_records_for(pool, &plugin_id).await?;
+        deleted += trim_records_for(&mut *conn, &plugin_id).await?;
     }
 
     Ok(deleted)

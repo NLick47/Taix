@@ -5,9 +5,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::constants;
+use crate::db_writer::WriteHandle;
 use crate::models::request::UpdateAppDurationRequest;
 use crate::routes::web_sentry::SentryState;
-use crate::services::app_timer::AppTimerService;
 
 #[derive(Debug, Deserialize)]
 struct PipeAppMsg {
@@ -60,7 +60,7 @@ mod imp {
 
     const PIPE_NAME: &str = r"\\.\pipe\TaixDaemon";
 
-    pub async fn start(state: Arc<SentryState>, pool: SqlitePool, plugins: std::sync::Arc<crate::plugins::PluginState>) {
+    pub async fn start(state: Arc<SentryState>, pool: SqlitePool, writer: WriteHandle, plugins: std::sync::Arc<crate::plugins::PluginState>) {
         let mut server = match create_server(true) {
             Ok(s) => s,
             Err(e) => {
@@ -102,10 +102,11 @@ mod imp {
             let semaphore = state.semaphore.clone();
             let state = state.clone();
             let pool = pool.clone();
+            let writer = writer.clone();
             let plugins = plugins.clone();
             tokio::spawn(async move {
                 let Ok(_permit) = semaphore.acquire().await else { return };
-                if let Err(e) = handle_client(server, state, pool, plugins).await {
+                if let Err(e) = handle_client(server, state, pool, writer, plugins).await {
                     tracing::warn!("[Pipe] Client handler error: {}", e);
                 }
             });
@@ -128,7 +129,7 @@ mod imp {
     use super::*;
     use tokio::net::UnixListener;
 
-    pub async fn start(state: Arc<SentryState>, pool: SqlitePool, plugins: std::sync::Arc<crate::plugins::PluginState>) {
+    pub async fn start(state: Arc<SentryState>, pool: SqlitePool, writer: WriteHandle, plugins: std::sync::Arc<crate::plugins::PluginState>) {
         let path = socket_path();
 
         if path.exists() {
@@ -163,10 +164,11 @@ mod imp {
             let semaphore = state.semaphore.clone();
             let state = state.clone();
             let pool = pool.clone();
+            let writer = writer.clone();
             let plugins = plugins.clone();
             tokio::spawn(async move {
                 let Ok(_permit) = semaphore.acquire().await else { return };
-                if let Err(e) = handle_client(stream, state, pool, plugins).await {
+                if let Err(e) = handle_client(stream, state, pool, writer, plugins).await {
                     tracing::warn!("[Pipe] Client handler error: {}", e);
                 }
             });
@@ -180,6 +182,7 @@ async fn handle_client<T>(
     client: T,
     state: Arc<SentryState>,
     pool: SqlitePool,
+    writer: WriteHandle,
     plugins: std::sync::Arc<crate::plugins::PluginState>,
 ) -> io::Result<()>
 where
@@ -298,7 +301,7 @@ where
                             };
 
                             if let Err(e) =
-                                AppTimerService::update_app_duration(&pool, req).await
+                                writer.update_app_duration(req).await
                             {
                                 tracing::warn!("[Pipe] Failed to update app duration: {}", e);
                             } else {

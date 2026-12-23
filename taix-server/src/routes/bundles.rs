@@ -9,6 +9,7 @@ use chrono::NaiveDateTime;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
+use crate::db_writer::WriteHandle;
 use crate::error::AppError;
 use crate::models::app::AppModel;
 use crate::models::bundle::{
@@ -16,7 +17,6 @@ use crate::models::bundle::{
     WebCategoryWithCount, WebChartBundle,
 };
 use crate::response::ApiResponse;
-use crate::services::app_data::AppDataService;
 use crate::services::category::CategoryService;
 use crate::services::config::ConfigService;
 use crate::services::data::DataService;
@@ -299,10 +299,10 @@ async fn web_categories_with_counts(
 }
 
 async fn batch_category(
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Json(req): Json<BatchCategoryRequest>,
 ) -> Json<ApiResponse<Vec<AppModel>>> {
-    match AppDataService::batch_update_category(&pool, req).await {
+    match writer.batch_update_category(req).await {
         Ok(data) => Json(ApiResponse::ok(data)),
         Err(e) => err_json(e),
     }
@@ -357,11 +357,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("taix-bundles-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let config_service = Arc::new(ConfigService::new(&root));
+        let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
 
         let app = router()
             .merge(crate::routes::category_summary::router())
             .with_state(pool.clone())
-            .layer(axum::extract::Extension(config_service));
+            .layer(axum::extract::Extension(config_service))
+            .layer(axum::extract::Extension(writer));
         (app, pool)
     }
 
@@ -603,6 +605,7 @@ mod differential_tests {
         let root = std::env::temp_dir().join(format!("taix-diff-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let config_service = Arc::new(ConfigService::new(&root));
+        let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
 
         let app = router()
             .merge(crate::routes::data::router())
@@ -611,7 +614,8 @@ mod differential_tests {
             .merge(crate::routes::category_summary::router())
             .merge(crate::routes::app_data::router())
             .with_state(pool.clone())
-            .layer(axum::extract::Extension(config_service));
+            .layer(axum::extract::Extension(config_service))
+            .layer(axum::extract::Extension(writer));
         (app, pool)
     }
 
@@ -914,11 +918,13 @@ mod differential_tests {
             r#"{"Version":4,"Behavior":{"IgnoreProcessList":["Code.exe"],"IsWhiteList":false}}"#,
         ).unwrap();
         let config_service = Arc::new(ConfigService::new(&root));
+        let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
 
         let app = router()
             .merge(crate::routes::data::router())
             .with_state(pool.clone())
-            .layer(axum::extract::Extension(config_service));
+            .layer(axum::extract::Extension(config_service))
+            .layer(axum::extract::Extension(writer));
         let start = format!("{today}T00:00:00");
         let tzq = "UTC";
 

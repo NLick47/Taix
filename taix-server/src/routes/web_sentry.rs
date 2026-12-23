@@ -6,16 +6,15 @@ use axum::{
     Router,
 };
 use serde::Deserialize;
-use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock, Semaphore};
 
+use crate::db_writer::WriteHandle;
 use crate::models::request::AddUrlBrowseTimeRequest;
-use crate::services::web_data::WebDataService;
 
 pub struct SentryState {
-    pub pool: SqlitePool,
+    pub writer: WriteHandle,
     pub is_sleep: RwLock<bool>,
     pub tx: broadcast::Sender<String>,
     pub web_favicons_dir: PathBuf,
@@ -73,14 +72,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<SentryState>) {
 
                         match serde_json::from_str::<WebBrowseData>(&text) {
                             Ok(data) => {
-                                let state = state.clone();
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
-                                        tracing::warn!("[WebSentry] Too many concurrent tasks, dropping browse data");
-                                        return;
-                                    };
-                                    handle_browse_data(state, data).await;
-                                });
+                                handle_browse_data(state.clone(), data).await;
                             }
                             Err(e) => {
                                 tracing::debug!("Failed to parse browse data: {}", e);
@@ -108,10 +100,11 @@ async fn handle_browse_data(state: Arc<SentryState>, data: WebBrowseData) {
         icon_url: data.icon,
     };
 
-    let favicons_dir = &state.web_favicons_dir;
-    let _ = WebDataService::add_url_browse_time(
-        &state.pool,
-        req,
-        Some(favicons_dir),
-    ).await;
+    if let Err(e) = state
+        .writer
+        .add_url_browse_time(req, Some(state.web_favicons_dir.clone()))
+        .await
+    {
+        tracing::warn!("[WebSentry] Failed to save browse data: {}", e);
+    }
 }

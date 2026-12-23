@@ -7,11 +7,11 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
+use crate::db_writer::WriteHandle;
 use crate::models::request::UpdateAppDurationRequest;
 use crate::plugins::current;
 use crate::plugins::PluginState;
 use crate::response::ApiResponse;
-use crate::services::app_timer::AppTimerService;
 
 pub fn router() -> Router<SqlitePool> {
     Router::new()
@@ -20,10 +20,10 @@ pub fn router() -> Router<SqlitePool> {
 }
 
 async fn update_app_duration(
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Json(req): Json<UpdateAppDurationRequest>,
 ) -> Json<ApiResponse<()>> {
-    match AppTimerService::update_app_duration(&pool, req).await {
+    match writer.update_app_duration(req).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(e) => Json(ApiResponse {
             code: 500,

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
+use crate::db_writer::WriteHandle;
 use crate::models::log::ColumnDataModel;
 use crate::models::request::{AddUrlBrowseTimeRequest, ApplyMatchRequest, UpdateSitesCategoryRequest};
 use crate::models::log::InfrastructureDataModel;
@@ -98,10 +99,10 @@ pub fn router() -> Router<SqlitePool> {
 }
 
 async fn add_url_browse_time(
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Json(req): Json<AddUrlBrowseTimeRequest>,
 ) -> Json<ApiResponse<()>> {
-    match WebDataService::add_url_browse_time(&pool, req, None).await {
+    match writer.add_url_browse_time(req, None).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }
@@ -141,8 +142,8 @@ async fn get_web_site_by_domain(State(pool): State<SqlitePool>, Query(q): Query<
     }
 }
 
-async fn update_web_site(State(pool): State<SqlitePool>, Path(id): Path<i64>, Json(req): Json<WebSiteModel>) -> Json<ApiResponse<Option<WebSiteModel>>> {
-    match WebDataService::update_web_site(&pool, id, req).await {
+async fn update_web_site(Extension(writer): Extension<WriteHandle>, Path(id): Path<i64>, Json(req): Json<WebSiteModel>) -> Json<ApiResponse<Option<WebSiteModel>>> {
+    match writer.update_web_site(id, req).await {
         Ok(data) => Json(ApiResponse::ok(data)),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }
@@ -155,15 +156,15 @@ async fn get_web_site_categories(State(pool): State<SqlitePool>) -> Json<ApiResp
     }
 }
 
-async fn create_web_site_category(State(pool): State<SqlitePool>, Json(req): Json<WebSiteCategoryModel>) -> Json<ApiResponse<WebSiteCategoryModel>> {
-    match WebDataService::create_web_site_category(&pool, req).await {
+async fn create_web_site_category(Extension(writer): Extension<WriteHandle>, Json(req): Json<WebSiteCategoryModel>) -> Json<ApiResponse<WebSiteCategoryModel>> {
+    match writer.create_web_site_category(req).await {
         Ok(data) => Json(ApiResponse::ok(data)),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }
 }
 
-async fn update_web_site_category(State(pool): State<SqlitePool>, Path(id): Path<i64>, Json(req): Json<WebSiteCategoryModel>) -> Json<ApiResponse<()>> {
-    match WebDataService::update_web_site_category(&pool, id, req).await {
+async fn update_web_site_category(Extension(writer): Extension<WriteHandle>, Path(id): Path<i64>, Json(req): Json<WebSiteCategoryModel>) -> Json<ApiResponse<()>> {
+    match writer.update_web_site_category(id, req).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(crate::error::AppError::Business(msg)) => Json(ApiResponse {
             code: 400,
@@ -175,10 +176,10 @@ async fn update_web_site_category(State(pool): State<SqlitePool>, Path(id): Path
 }
 
 async fn delete_web_site_category(
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Path(id): Path<i64>,
 ) -> Json<ApiResponse<()>> {
-    match WebDataService::delete_web_site_category(&pool, id).await {
+    match writer.delete_web_site_category(id).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(crate::error::AppError::Business(msg)) => Json(ApiResponse {
             code: 400,
@@ -189,8 +190,8 @@ async fn delete_web_site_category(
     }
 }
 
-async fn update_web_sites_category(State(pool): State<SqlitePool>, Json(req): Json<UpdateSitesCategoryRequest>) -> Json<ApiResponse<()>> {
-    match WebDataService::update_web_sites_category(&pool, req).await {
+async fn update_web_sites_category(Extension(writer): Extension<WriteHandle>, Json(req): Json<UpdateSitesCategoryRequest>) -> Json<ApiResponse<()>> {
+    match writer.update_web_sites_category(req).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }
@@ -203,8 +204,8 @@ async fn get_unset_category_web_sites(State(pool): State<SqlitePool>, Extension(
     }
 }
 
-async fn clear_web_data(State(pool): State<SqlitePool>, Query(q): Query<ClearWebQuery>) -> Json<ApiResponse<()>> {
-    match WebDataService::clear_web_data(&pool, q.start.map(|d| d.date()), q.end.map(|d| d.date()), q.site_id, &q.timezone).await {
+async fn clear_web_data(Extension(writer): Extension<WriteHandle>, Query(q): Query<ClearWebQuery>) -> Json<ApiResponse<()>> {
+    match writer.clear_web_data(q.start.map(|d| d.date()), q.end.map(|d| d.date()), q.site_id, q.timezone).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }
@@ -281,10 +282,10 @@ async fn get_web_export_data(State(pool): State<SqlitePool>, Extension(config_se
 }
 
 async fn apply_url_match(
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Json(req): Json<ApplyMatchRequest>,
 ) -> Json<ApiResponse<usize>> {
-    match WebDataService::apply_url_match(&pool, req.patterns).await {
+    match writer.apply_url_match(req.patterns).await {
         Ok(count) => Json(ApiResponse::ok(count)),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }

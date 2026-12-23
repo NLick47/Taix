@@ -1,5 +1,5 @@
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
-use sqlx::SqlitePool;
+use sqlx::SqliteConnection;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -20,7 +20,7 @@ pub struct AppTimerService;
 
 impl AppTimerService {
     pub async fn update_app_duration(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         req: UpdateAppDurationRequest,
     ) -> Result<(), AppError> {
         let process = req.process_name;
@@ -55,8 +55,6 @@ impl AppTimerService {
             );
         }
 
-        let mut tx = pool.begin().await?;
-
         let start_time_key = start_time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         // 旧客户端没有 sessionId：用进程+开始时间+时长兜底。
@@ -81,7 +79,7 @@ impl AppTimerService {
         .bind(&process)
         .bind(&start_time_key)
         .bind(duration)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         if dedup_result.rows_affected() == 0 {
@@ -89,7 +87,6 @@ impl AppTimerService {
                 "update_app_duration: duplicate session skipped for {}@{}",
                 process, session_id
             );
-            tx.commit().await?;
             return Ok(());
         }
 
@@ -167,7 +164,7 @@ impl AppTimerService {
 
         let app_id = match sqlx::query_as::<_, (i64,)>("SELECT ID FROM AppModels WHERE Name = ?")
             .bind(&process)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?
         {
             Some((id,)) => {
@@ -180,16 +177,16 @@ impl AppTimerService {
                     .bind(&req.icon_file)
                     .bind(&req.description)
                     .bind(id)
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await?;
                 }
                 id
             }
             None => {
                 info!("update_app_duration: auto-creating AppModel for '{}'", process);
-                let category_id = match CategoryService::match_category_by_path(pool, req.file.as_deref()).await {
+                let category_id = match CategoryService::match_category_by_path(&mut *conn, req.file.as_deref()).await {
                     Some(id) => id,
-                    None => CategoryService::get_system_category_id(&mut *tx).await?,
+                    None => CategoryService::get_system_category_id(&mut *conn).await?,
                 };
                 let result = sqlx::query(
                     "INSERT INTO AppModels (Name, Alias, CategoryID, TotalTime, File, IconFile, Description) VALUES (?, ?, ?, 0, ?, ?, ?)",
@@ -200,7 +197,7 @@ impl AppTimerService {
                 .bind(&req.file)
                 .bind(&req.icon_file)
                 .bind(&req.description)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
                 result.last_insert_rowid()
             }
@@ -209,7 +206,7 @@ impl AppTimerService {
         sqlx::query("UPDATE AppModels SET TotalTime = TotalTime + ? WHERE ID = ?")
             .bind(duration)
             .bind(app_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
 
         // 保存时间轴
@@ -224,7 +221,7 @@ impl AppTimerService {
         .bind(start_time)
         .bind(end_time)
         .bind(duration)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         // DailyLog 使用 UPSERT，利用唯一索引 (Date, AppModelID) 保证并发安全
@@ -242,7 +239,7 @@ impl AppTimerService {
             .bind(&date_str)
             .bind(app_id)
             .bind(*duration_val)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -260,17 +257,15 @@ impl AppTimerService {
             .bind(*dt_key)
             .bind(app_id)
             .bind(*duration_val)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-
-        tx.commit().await?;
 
         Ok(())
     }
 
 
-    async fn cleanup_expired_dedup_records(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    pub async fn cleanup_expired_dedup_records(conn: &mut SqliteConnection) -> Result<u64, AppError> {
         let result = sqlx::query(
             r#"
             DELETE FROM AppDurationRequests
@@ -278,18 +273,13 @@ impl AppTimerService {
             "#,
         )
         .bind(DEDUP_RETENTION_DAYS)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
 
         Ok(result.rows_affected())
     }
 
-    async fn cleanup_expired_sessions(pool: &SqlitePool, config_service: &ConfigService) -> Result<u64, sqlx::Error> {
-        let days = match config_service.get_or_load().await {
-            Ok(config) => config.general.data_retention_days.max(1) as i64,
-            Err(_) => DEFAULT_SESSION_RETENTION_DAYS,
-        };
-
+    pub async fn cleanup_expired_sessions(conn: &mut SqliteConnection, days: i64) -> Result<u64, AppError> {
         let result = sqlx::query(
             r#"
             DELETE FROM AppSessions
@@ -297,21 +287,20 @@ impl AppTimerService {
             "#,
         )
         .bind(days)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
 
         Ok(result.rows_affected())
     }
 
-    // 首次 tick 立即触发，启动时先清一轮；Skip 避免休眠后连续补偿。
-    pub async fn run_cleanup_task(pool: SqlitePool, config_service: Arc<ConfigService>) {
+    pub async fn run_cleanup_task(writer: crate::db_writer::WriteHandle, config_service: Arc<ConfigService>) {
         let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             interval.tick().await;
 
-            match Self::cleanup_expired_dedup_records(&pool).await {
+            match writer.cleanup_expired_dedup_records().await {
                 Ok(0) => {
                     tracing::debug!("no expired AppDurationRequests records to clean up");
                 }
@@ -323,7 +312,12 @@ impl AppTimerService {
                 }
             }
 
-            match Self::cleanup_expired_sessions(&pool, &config_service).await {
+            let days = match config_service.get_or_load().await {
+                Ok(config) => config.general.data_retention_days.max(1) as i64,
+                Err(_) => DEFAULT_SESSION_RETENTION_DAYS,
+            };
+
+            match writer.cleanup_expired_sessions(days).await {
                 Ok(0) => {
                     tracing::debug!("no expired AppSessions records to clean up");
                 }
@@ -335,7 +329,7 @@ impl AppTimerService {
                 }
             }
 
-            match crate::plugins::service::trim_records(&pool).await {
+            match writer.trim_plugin_records().await {
                 Ok(0) => {
                     tracing::debug!("no PluginRecords beyond the per-plugin cap");
                 }
@@ -347,7 +341,7 @@ impl AppTimerService {
                 }
             }
 
-            if let Err(e) = sqlx::query("PRAGMA optimize").execute(&pool).await {
+            if let Err(e) = writer.optimize().await {
                 tracing::error!(error = %e, "failed to run PRAGMA optimize");
             }
         }

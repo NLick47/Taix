@@ -7,6 +7,7 @@ pub const DEFAULT_HTTP_PORT: u16 = 37_091;
 pub const DEFAULT_WEBSOCKET_PORT: u16 = 8_908;
 pub const BROADCAST_CHANNEL_CAPACITY: usize = 128;
 pub const MAX_CONCURRENT_PIPE_CLIENTS: usize = 16;
+pub const WRITE_QUEUE_CAPACITY: usize = 1024;
 
 pub const PIPE_CONNECT_RETRY_INTERVAL_SECS: u64 = 1;
 #[cfg(target_os = "windows")]

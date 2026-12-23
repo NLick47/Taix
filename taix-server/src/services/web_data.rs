@@ -1,6 +1,6 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use regex::RegexSet;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::constants;
+use crate::db_writer::WriteHandle;
 use crate::error::AppError;
 use crate::models::bundle::WebCategoryWithCount;
 use crate::models::request::{AddUrlBrowseTimeRequest, UpdateSitesCategoryRequest};
@@ -15,7 +16,7 @@ use crate::models::log::{ColumnDataModel, InfrastructureDataModel};
 use crate::models::web::{WebBrowseLogModel, WebSiteCategoryModel, WebSiteJoinCols, WebSiteModel, WebUrlModel, WEB_SITE_JOIN_COLS_SQL};
 use crate::services::config::ConfigService;
 use crate::services::web_domain::{
-    clean_title, extract_domain, extract_domain_scheme, extract_site_name, host_without_port,
+    clean_title, extract_domain, extract_site_name, host_without_port,
     is_loopback_site_domain, is_placeholder_site_title,
 };
 use crate::utils::{excluded_clause, parse_timezone, tz_day_end, tz_day_start, tz_naive_to_utc};
@@ -49,9 +50,14 @@ pub(crate) async fn invalidate_web_category_cache() {
     *cache = None;
 }
 
-async fn invalidate_url_match_cache() {
+pub(crate) async fn invalidate_url_match_cache() {
     let mut cache = url_match_cache().write().await;
     *cache = None;
+}
+
+pub(crate) async fn invalidate_web_caches() {
+    invalidate_web_category_cache().await;
+    invalidate_url_match_cache().await;
 }
 
 static EXCLUDED_SITE_IDS_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<(Vec<i64>, std::time::Instant)>>> =
@@ -108,7 +114,7 @@ async fn get_excluded_site_ids(
 pub struct WebDataService;
 
 impl WebDataService {
-    pub async fn add_url_browse_time(pool: &SqlitePool, req: AddUrlBrowseTimeRequest, favicons_dir: Option<&Path>) -> Result<(i64, i64), AppError> {
+    pub async fn add_url_browse_time(conn: &mut SqliteConnection, req: AddUrlBrowseTimeRequest) -> Result<(i64, i64), AppError> {
         if req.url.is_empty() {
             debug!("add_url_browse_time: empty url");
             return Ok((0, 0));
@@ -153,7 +159,6 @@ impl WebDataService {
             current_req.duration = constants::MAX_WEB_DURATION_SECS;
         }
 
-        let mut tx = pool.begin().await?;
         let mut loop_count = 0;
         let (result_site_id, result_url_id) = loop {
             loop_count += 1;
@@ -187,21 +192,21 @@ impl WebDataService {
 
             let site_id: i64 = {
                 let existing: Option<(i64, Option<String>)> = sqlx::query_as("SELECT ID, Title FROM WebSiteModels WHERE Domain = ?")
-                    .bind(&domain).fetch_optional(&mut *tx).await?;
+                    .bind(&domain).fetch_optional(&mut *conn).await?;
                 if let Some((id, existing_title)) = existing {
                     if is_loopback_site_domain(&domain)
                         && site_title != domain
                         && existing_title.as_deref().is_some_and(|t| is_placeholder_site_title(t, &domain))
                     {
                         sqlx::query("UPDATE WebSiteModels SET Title = ? WHERE ID = ?")
-                            .bind(&site_title).bind(id).execute(&mut *tx).await?;
+                            .bind(&site_title).bind(id).execute(&mut *conn).await?;
                     }
                     id
                 } else {
                     let matched_category_id = match_url_for_new_site(&domain).await;
                     let category_id = matched_category_id.unwrap_or(get_system_category_id_cached().await);
                     sqlx::query("INSERT INTO WebSiteModels (Title, Domain, CategoryID) VALUES (?, ?, ?)")
-                        .bind(&site_title).bind(&domain).bind(category_id).execute(&mut *tx).await?.last_insert_rowid()
+                        .bind(&site_title).bind(&domain).bind(category_id).execute(&mut *conn).await?.last_insert_rowid()
                 }
             };
 
@@ -209,15 +214,15 @@ impl WebDataService {
 
             let url_id: i64 = {
                 let existing: Option<(i64,)> = sqlx::query_as("SELECT ID FROM WebUrlModels WHERE Url = ?")
-                    .bind(&current_req.url).fetch_optional(&mut *tx).await?;
+                    .bind(&current_req.url).fetch_optional(&mut *conn).await?;
                 if let Some((id,)) = existing { id } else {
                     sqlx::query("INSERT INTO WebUrlModels (Url, Title) VALUES (?, ?)")
-                        .bind(&current_req.url).bind(&url_title).execute(&mut *tx).await?.last_insert_rowid()
+                        .bind(&current_req.url).bind(&url_title).execute(&mut *conn).await?.last_insert_rowid()
                 }
             };
 
             let existing: Option<(i64, i64)> = sqlx::query_as("SELECT ID, Duration FROM WebBrowseLogModels WHERE LogTime = ? AND UrlId = ?")
-                .bind(log_time).bind(url_id).fetch_optional(&mut *tx).await?;
+                .bind(log_time).bind(url_id).fetch_optional(&mut *conn).await?;
 
             let actual_added = if let Some((id, existing_duration)) = existing {
                 let new_duration = (existing_duration + now_duration).min(constants::SECS_PER_HOUR);
@@ -226,17 +231,17 @@ impl WebDataService {
                     next_duration += overflow;
                 }
                 sqlx::query("UPDATE WebBrowseLogModels SET Duration = ? WHERE ID = ?")
-                    .bind(new_duration).bind(id).execute(&mut *tx).await?;
+                    .bind(new_duration).bind(id).execute(&mut *conn).await?;
                 now_duration - overflow
             } else {
                 sqlx::query("INSERT INTO WebBrowseLogModels (UrlId, LogTime, Duration, SiteId) VALUES (?, ?, ?, ?)")
-                    .bind(url_id).bind(log_time).bind(now_duration).bind(site_id).execute(&mut *tx).await?;
+                    .bind(url_id).bind(log_time).bind(now_duration).bind(site_id).execute(&mut *conn).await?;
                 now_duration
             };
 
             if actual_added > 0 {
                 sqlx::query("UPDATE WebSiteModels SET Duration = MIN(Duration + ?, ?) WHERE ID = ?")
-                    .bind(actual_added).bind(constants::MAX_SITE_DURATION_SECS).bind(site_id).execute(&mut *tx).await?;
+                    .bind(actual_added).bind(constants::MAX_SITE_DURATION_SECS).bind(site_id).execute(&mut *conn).await?;
             }
 
             if next_duration > 0 {
@@ -252,30 +257,6 @@ impl WebDataService {
 
             break (site_id, url_id);
         };
-
-        tx.commit().await?;
-
-        // 尝试保存图标
-        if let Some(dir) = favicons_dir {
-            let icon_url = current_req.icon_url.clone();
-            let url_str = current_req.url.clone();
-            let pool = pool.clone();
-            let dir = dir.to_path_buf();
-            tokio::spawn(async move {
-                // 如果有图标URL，直接下载
-                if let Some(ref icon_url) = icon_url {
-                    if !icon_url.is_empty() && (icon_url.starts_with("http://") || icon_url.starts_with("https://")) {
-                        let _ = save_icon(icon_url, &dir, result_site_id, result_url_id, &pool).await;
-                        return;
-                    }
-                }
-                // 否则尝试从域名获取默认favicon
-                if let Some((scheme, domain)) = extract_domain_scheme(&url_str) {
-                let default_icon_url = format!("{}://{}/favicon.ico", scheme, domain);
-                let _ = save_icon(&default_icon_url, &dir, result_site_id, result_url_id, &pool).await;
-            }
-            });
-        }
 
         Ok((result_site_id, result_url_id))
     }
@@ -377,14 +358,12 @@ impl WebDataService {
             .collect())
     }
 
-    pub async fn create_web_site_category(pool: &SqlitePool, data: WebSiteCategoryModel) -> Result<WebSiteCategoryModel, AppError> {
+    pub async fn create_web_site_category(conn: &mut SqliteConnection, data: WebSiteCategoryModel) -> Result<WebSiteCategoryModel, AppError> {
         info!("create_web_site_category: name={}", data.name);
         let id = sqlx::query("INSERT INTO WebSiteCategoryModels (Name, IconFile, Color, IsUrlMatch, UrlPatterns) VALUES (?, ?, ?, ?, ?)")
             .bind(&data.name).bind(&data.icon_file).bind(&data.color)
             .bind(data.is_url_match).bind(&data.url_patterns)
-            .execute(pool).await?.last_insert_rowid();
-        invalidate_web_category_cache().await;
-        invalidate_url_match_cache().await;
+            .execute(&mut *conn).await?.last_insert_rowid();
         Ok(WebSiteCategoryModel {
             id,
             name: data.name,
@@ -396,29 +375,25 @@ impl WebDataService {
         })
     }
 
-    pub async fn update_web_site_category(pool: &SqlitePool, id: i64, data: WebSiteCategoryModel) -> Result<(), AppError> {
+    pub async fn update_web_site_category(conn: &mut SqliteConnection, id: i64, data: WebSiteCategoryModel) -> Result<(), AppError> {
         info!("update_web_site_category: id={}", id);
         let existing: Option<WebSiteCategoryModel> = sqlx::query_as("SELECT * FROM WebSiteCategoryModels WHERE ID = ?")
-            .bind(id).fetch_optional(pool).await?;
+            .bind(id).fetch_optional(&mut *conn).await?;
         if existing.is_none() {
             return Err(AppError::Business("分类不存在".to_string()));
         }
         sqlx::query("UPDATE WebSiteCategoryModels SET Name = ?, IconFile = ?, Color = ?, IsUrlMatch = ?, UrlPatterns = ? WHERE ID = ?")
             .bind(&data.name).bind(&data.icon_file).bind(&data.color)
             .bind(data.is_url_match).bind(&data.url_patterns).bind(id)
-            .execute(pool).await?;
-        invalidate_web_category_cache().await;
-        invalidate_url_match_cache().await;
+            .execute(&mut *conn).await?;
         Ok(())
     }
 
-    pub async fn delete_web_site_category(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
+    pub async fn delete_web_site_category(conn: &mut SqliteConnection, id: i64) -> Result<(), AppError> {
         info!("delete_web_site_category: id={}", id);
 
-        let mut tx = pool.begin().await?;
-
         let existing: Option<WebSiteCategoryModel> = sqlx::query_as("SELECT * FROM WebSiteCategoryModels WHERE ID = ?")
-            .bind(id).fetch_optional(&mut *tx).await?;
+            .bind(id).fetch_optional(&mut *conn).await?;
 
         let Some(existing) = existing else {
             return Err(AppError::Business("分类不存在".to_string()));
@@ -431,30 +406,27 @@ impl WebDataService {
         let site_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM WebSiteModels WHERE CategoryID = ?")
                 .bind(id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *conn)
                 .await?;
 
         if site_count > 0 {
             let system_category_id: i64 =
                 sqlx::query_scalar("SELECT ID FROM WebSiteCategoryModels WHERE IsSystem = 1 LIMIT 1")
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut *conn)
                     .await?;
 
             sqlx::query("UPDATE WebSiteModels SET CategoryID = ? WHERE CategoryID = ?")
                 .bind(system_category_id)
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
 
         sqlx::query("DELETE FROM WebSiteCategoryModels WHERE ID = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
 
-        tx.commit().await?;
-        invalidate_web_category_cache().await;
-        invalidate_url_match_cache().await;
         Ok(())
     }
 
@@ -472,20 +444,25 @@ impl WebDataService {
         Ok(site)
     }
 
-    pub async fn update_web_site(pool: &SqlitePool, id: i64, website: WebSiteModel) -> Result<Option<WebSiteModel>, AppError> {
+    pub async fn update_web_site(conn: &mut SqliteConnection, id: i64, website: WebSiteModel) -> Result<Option<WebSiteModel>, AppError> {
         info!("update_web_site: id={}", id);
         sqlx::query("UPDATE WebSiteModels SET Alias = ?, Domain = ?, Title = ? WHERE ID = ?")
             .bind(&website.alias).bind(&website.domain).bind(&website.title).bind(id)
-            .execute(pool).await?;
-        Self::get_web_site(pool, id).await
+            .execute(&mut *conn).await?;
+        let site: Option<WebSiteModel> =
+            sqlx::query_as("SELECT * FROM WebSiteModels WHERE ID = ?")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        Ok(site)
     }
 
-    pub async fn update_web_sites_category(pool: &SqlitePool, req: UpdateSitesCategoryRequest) -> Result<(), AppError> {
+    pub async fn update_web_sites_category(conn: &mut SqliteConnection, req: UpdateSitesCategoryRequest) -> Result<(), AppError> {
         info!("update_web_sites_category: site_ids={:?} category_id={}", req.site_ids, req.category_id);
         let category_id = if req.category_id > 0 {
             let cat_exists: Option<(i64,)> = sqlx::query_as("SELECT ID FROM WebSiteCategoryModels WHERE ID = ?")
                 .bind(req.category_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
             if cat_exists.is_none() {
                 warn!("update_web_sites_category: category_id={} not found, fallback to system category", req.category_id);
@@ -500,7 +477,7 @@ impl WebDataService {
             category_id
         } else {
             let system_id: Option<(i64,)> = sqlx::query_as("SELECT ID FROM WebSiteCategoryModels WHERE IsSystem = 1 LIMIT 1")
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
             match system_id {
                 Some((id,)) => id,
@@ -521,7 +498,7 @@ impl WebDataService {
                 first = false;
             }
             builder.push(")");
-            builder.build().execute(pool).await?;
+            builder.build().execute(&mut *conn).await?;
         }
         Ok(())
     }
@@ -554,16 +531,16 @@ impl WebDataService {
             .collect())
     }
 
-    pub async fn clear_web_data(pool: &SqlitePool, start: Option<NaiveDate>, end: Option<NaiveDate>, site_id: Option<i64>, tz_id: &str) -> Result<(), AppError> {
+    pub async fn clear_web_data(conn: &mut SqliteConnection, start: Option<NaiveDate>, end: Option<NaiveDate>, site_id: Option<i64>, tz_id: &str) -> Result<(), AppError> {
         info!("clear_web_data: start={:?} end={:?} site_id={:?}", start, end, site_id);
         if let Some(sid) = site_id {
-            sqlx::query("DELETE FROM WebBrowseLogModels WHERE SiteId = ?").bind(sid).execute(pool).await?;
+            sqlx::query("DELETE FROM WebBrowseLogModels WHERE SiteId = ?").bind(sid).execute(&mut *conn).await?;
             sqlx::query(
                 "UPDATE WebSiteModels SET Duration = COALESCE((SELECT SUM(Duration) FROM WebBrowseLogModels WHERE SiteId = ?), 0) WHERE ID = ?"
             )
             .bind(sid)
             .bind(sid)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         } else if let (Some(start), Some(end)) = (start, end) {
             let end_dt = NaiveDateTime::new(
@@ -573,13 +550,13 @@ impl WebDataService {
             let utc_start = tz_naive_to_utc(NaiveDateTime::new(start, chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()), &parse_timezone(tz_id));
             let utc_end = tz_naive_to_utc(end_dt, &parse_timezone(tz_id));
             sqlx::query("DELETE FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime <= ?")
-                .bind(utc_start).bind(utc_end).execute(pool).await?;
+                .bind(utc_start).bind(utc_end).execute(&mut *conn).await?;
 
             // 重算所有 WebSite 的 Duration，避免按日期范围清除后总计虚高
             sqlx::query(
                 "UPDATE WebSiteModels SET Duration = COALESCE((SELECT SUM(Duration) FROM WebBrowseLogModels WHERE SiteId = WebSiteModels.ID), 0)"
             )
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         }
         Ok(())
@@ -1192,15 +1169,15 @@ impl WebDataService {
         Ok(crate::models::web::WebExportDataResult { logs })
     }
 
-    pub async fn apply_url_match(pool: &SqlitePool, patterns: Option<Vec<String>>) -> Result<usize, AppError> {
+    pub async fn apply_url_match(conn: &mut SqliteConnection, patterns: Option<Vec<String>>) -> Result<usize, AppError> {
         let rules = if let Some(ref p) = patterns {
             if p.is_empty() {
                 return Ok(0);
             }
-            let categories = Self::get_web_site_categories(pool).await?;
+            let categories = Self::load_web_site_categories(conn).await?;
             build_url_match_rules_from_categories_with_patterns(&categories, p)
         } else {
-            Self::load_url_match_rules(pool).await?
+            Self::load_url_match_rules_conn(conn).await?
         };
 
         if rules.is_empty() {
@@ -1210,14 +1187,14 @@ impl WebDataService {
         let sites: Vec<(i64, String, i64)> = sqlx::query_as(
             "SELECT ID, Domain, CategoryID FROM WebSiteModels WHERE Domain IS NOT NULL"
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
         let mut to_update: Vec<(i64, i64)> = Vec::new();
         let system_category_id: i64 = sqlx::query_scalar(
             "SELECT ID FROM WebSiteCategoryModels WHERE IsSystem = 1 LIMIT 1"
         )
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?
         .unwrap_or(0);
 
@@ -1233,7 +1210,6 @@ impl WebDataService {
             return Ok(0);
         }
 
-        let mut tx = pool.begin().await?;
         let mut updated = 0usize;
         for (site_id, category_id) in &to_update {
             let result = sqlx::query(
@@ -1242,19 +1218,52 @@ impl WebDataService {
             .bind(category_id)
             .bind(site_id)
             .bind(category_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             if result.rows_affected() > 0 {
                 updated += 1;
             }
         }
-        tx.commit().await?;
 
         if updated > 0 {
             info!("URL match applied: {} sites re-categorized", updated);
         }
 
         Ok(updated)
+    }
+
+    async fn load_web_site_categories(conn: &mut SqliteConnection) -> Result<Vec<WebSiteCategoryModel>, AppError> {
+        let mut cats: Vec<WebSiteCategoryModel> =
+            sqlx::query_as("SELECT * FROM WebSiteCategoryModels WHERE IsSystem = 0")
+                .fetch_all(&mut *conn)
+                .await?;
+        let system: Option<WebSiteCategoryModel> =
+            sqlx::query_as("SELECT * FROM WebSiteCategoryModels WHERE IsSystem = 1 LIMIT 1")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(sys) = system {
+            let mut all = vec![sys];
+            all.append(&mut cats);
+            Ok(all)
+        } else {
+            Ok(cats)
+        }
+    }
+
+    async fn load_url_match_rules_conn(conn: &mut SqliteConnection) -> Result<Vec<CompiledUrlMatchRule>, AppError> {
+        {
+            let cache = url_match_cache().read().await;
+            if let Some(cached) = cache.as_ref() {
+                if !cached.is_empty() {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let categories = Self::load_web_site_categories(conn).await?;
+        let rules = build_url_match_rules_from_categories(&categories);
+        let mut cache = url_match_cache().write().await;
+        *cache = Some(rules.clone());
+        Ok(rules)
     }
 
     async fn load_url_match_rules(pool: &SqlitePool) -> Result<Vec<CompiledUrlMatchRule>, AppError> {
@@ -1284,7 +1293,7 @@ impl WebDataService {
 
 }
 
-async fn save_icon(icon_url: &str, favicons_dir: &Path, site_id: i64, url_id: i64, pool: &SqlitePool) -> Result<(), AppError> {
+pub(crate) async fn save_icon(icon_url: &str, favicons_dir: &Path, site_id: i64, url_id: i64, writer: &WriteHandle) -> Result<(), AppError> {
     if icon_url.starts_with("data:") {
         return Ok(());
     }
@@ -1359,10 +1368,9 @@ async fn save_icon(icon_url: &str, favicons_dir: &Path, site_id: i64, url_id: i6
 
     tokio::fs::write(&filepath, bytes).await?;
 
-    sqlx::query("UPDATE WebSiteModels SET IconFile = ? WHERE ID = ?")
-        .bind(&relative_path).bind(site_id).execute(pool).await?;
-    sqlx::query("UPDATE WebUrlModels SET IconFile = ? WHERE ID = ?")
-        .bind(&relative_path).bind(url_id).execute(pool).await?;
+    writer
+        .update_icon(site_id, url_id, relative_path)
+        .await?;
 
     Ok(())
 }

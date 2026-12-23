@@ -10,6 +10,7 @@ use sqlx::SqlitePool;
 use crate::models::log::{
     AppSessionModel, ColumnDataModel, DailyLogModel, ExportDataResult, HoursLogModel, TodaySummary,
 };
+use crate::db_writer::WriteHandle;
 use crate::plugins::{current, PluginState};
 use crate::response::ApiResponse;
 use crate::services::config::ConfigService;
@@ -137,15 +138,15 @@ async fn get_process_month_log_list(State(pool): State<SqlitePool>, Query(q): Qu
     }
 }
 
-async fn clear_app_data(State(pool): State<SqlitePool>, Path(app_id): Path<i64>, Query(q): Query<ClearQuery>) -> Json<ApiResponse<()>> {
-    match DataService::clear_app_data(&pool, app_id, q.month.map(|d| d.date()), &q.timezone).await {
+async fn clear_app_data(Extension(writer): Extension<WriteHandle>, Path(app_id): Path<i64>, Query(q): Query<ClearQuery>) -> Json<ApiResponse<()>> {
+    match writer.clear_app_data(app_id, q.month.map(|d| d.date()), q.timezone).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }
 }
 
-async fn clear_range(State(pool): State<SqlitePool>, Query(q): Query<ClearRangeQuery>) -> Json<ApiResponse<()>> {
-    match DataService::clear_range(&pool, q.start.date(), q.end.date(), &q.timezone).await {
+async fn clear_range(Extension(writer): Extension<WriteHandle>, Query(q): Query<ClearRangeQuery>) -> Json<ApiResponse<()>> {
+    match writer.clear_range(q.start.date(), q.end.date(), q.timezone).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(e) => Json(ApiResponse { code: 500, message: e.to_string(), data: None }),
     }

@@ -1,10 +1,11 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     routing::{get},
     Json, Router,
 };
 use sqlx::SqlitePool;
 
+use crate::db_writer::WriteHandle;
 use crate::models::app::AppModel;
 use crate::models::request::{CreateAppRequest, UpdateAppRequest};
 use crate::response::ApiResponse;
@@ -58,10 +59,10 @@ async fn get_app_by_name(
 }
 
 async fn create_app(
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Json(req): Json<CreateAppRequest>,
 ) -> Json<ApiResponse<AppModel>> {
-    match AppDataService::create_app(&pool, req).await {
+    match writer.create_app(req).await {
         Ok(data) => Json(ApiResponse::ok(data)),
         Err(e) => Json(ApiResponse {
             code: 500,
@@ -72,11 +73,11 @@ async fn create_app(
 }
 
 async fn update_app(
-    State(pool): State<SqlitePool>,
+    Extension(writer): Extension<WriteHandle>,
     Path(id): Path<i64>,
     Json(req): Json<UpdateAppRequest>,
 ) -> Json<ApiResponse<()>> {
-    match AppDataService::update_app(&pool, id, req).await {
+    match writer.update_app(id, req).await {
         Ok(_) => Json(ApiResponse::ok_empty()),
         Err(e) => Json(ApiResponse {
             code: 500,

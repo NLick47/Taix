@@ -472,9 +472,11 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::migrations::run(&pool, "Asia/Shanghai").await.unwrap();
 
+        let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
         let cap = constants::PLUGIN_RECORDS_MAX_PER_PLUGIN as usize;
         for i in 0..cap + 8 {
-            service::upsert_record(&pool, "reminder", &format!("k{i}"), &serde_json::json!(i))
+            writer
+                .upsert_plugin_record("reminder", &format!("k{i}"), &serde_json::json!(i))
                 .await
                 .unwrap();
         }

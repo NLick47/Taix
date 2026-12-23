@@ -1,5 +1,6 @@
 pub mod constants;
 pub mod db;
+pub mod db_writer;
 pub mod error;
 pub mod migrations;
 pub mod models;
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
+use db_writer::WriteHandle;
 use services::config::ConfigService;
 
 pub fn parse_data_dir(args: &[String]) -> PathBuf {
@@ -47,6 +49,7 @@ pub fn parse_server_addr() -> anyhow::Result<SocketAddr> {
 
 pub fn create_app(
     pool: SqlitePool,
+    writer: WriteHandle,
     config_service: Arc<ConfigService>,
     web_enabled_tx: tokio::sync::watch::Sender<bool>,
     plugin_state: Arc<plugins::PluginState>,
@@ -98,5 +101,6 @@ pub fn create_app(
         .layer(axum::extract::Extension(config_service))
         .layer(axum::extract::Extension(web_enabled_tx))
         .layer(axum::extract::Extension(plugin_state))
+        .layer(axum::extract::Extension(writer))
         .with_state(pool)
 }

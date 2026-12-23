@@ -65,11 +65,19 @@ private struct LegacyMessage: Codable {
     }
 }
 
+private struct PendingMessage {
+    let payload: Data
+    let isCurrent: Bool
+}
+
 actor TransportClient {
     private let socketPath: String
+    private let maxPending = 1024
     private var fileDescriptor: Int32?
-    private var messageContinuation: AsyncStream<Data>.Continuation?
+    private var pending: [PendingMessage] = []
+    private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var sendTask: Task<Void, Never>?
+    private var isStopped = false
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -81,25 +89,29 @@ actor TransportClient {
     }
 
     func start() {
-        var continuation: AsyncStream<Data>.Continuation!
-        let stream = AsyncStream<Data>(bufferingPolicy: .bufferingNewest(50)) { cont in
+        guard sendTask == nil else { return }
+        isStopped = false
+        var continuation: AsyncStream<Void>.Continuation!
+        let stream = AsyncStream<Void>(bufferingPolicy: .bufferingNewest(1)) { cont in
             continuation = cont
         }
-        self.messageContinuation = continuation
-
+        wakeContinuation = continuation
         sendTask = Task { [weak self] in
-            guard let self else { return }
-            for await message in stream {
+            for await _ in stream {
                 guard !Task.isCancelled else { break }
-                await self.sendWithRetry(message)
+                await self?.pump()
             }
         }
+        wakeContinuation?.yield(())
     }
 
     func stop() {
-        messageContinuation?.finish()
+        isStopped = true
+        wakeContinuation?.finish()
+        wakeContinuation = nil
         sendTask?.cancel()
         sendTask = nil
+        pending.removeAll()
         disconnect()
     }
 
@@ -115,7 +127,7 @@ actor TransportClient {
             Logger.debug("Transport enqueue: \(json)")
         }
 
-        enqueue(data)
+        enqueue(data, current: false)
     }
 
     /// M4 心跳消息（与 Windows monitor 同一 JSON 形状）
@@ -142,7 +154,7 @@ actor TransportClient {
             return
         }
         Logger.debug("Transport enqueue current: \(String(data: data, encoding: .utf8) ?? "")")
-        enqueue(data)
+        enqueue(data, current: true)
     }
 
     /// 睡眠/唤醒状态消息（与 Windows monitor 同一 JSON：`{"t":"sleep"}` / `{"t":"wake"}`）。
@@ -157,45 +169,87 @@ actor TransportClient {
             return
         }
         Logger.debug("Transport enqueue lifecycle: \(message.t)")
-        enqueue(data)
+        enqueue(data, current: false)
     }
 
-    private func enqueue(_ data: Data) {
+    private func enqueue(_ data: Data, current: Bool) {
+        guard !isStopped else { return }
         var payload = data
-        payload.append(10) // newline
-        messageContinuation?.yield(payload)
+        payload.append(10)
+        if current {
+            pending.removeAll { $0.isCurrent }
+        }
+        if pending.count >= maxPending {
+            if current {
+                Logger.error("Transport pending overflow, dropped incoming current message")
+                return
+            }
+            if let index = pending.firstIndex(where: { $0.isCurrent }) {
+                pending.remove(at: index)
+                Logger.error("Transport pending overflow, dropped one current message")
+            } else {
+                pending.removeFirst()
+                Logger.error("Transport pending overflow, dropped oldest message")
+            }
+        }
+        pending.append(PendingMessage(payload: payload, isCurrent: current))
+        wakeContinuation?.yield(())
     }
 
-    private func sendWithRetry(_ message: Data) async {
-        let maxAttempts = 10
+    private func takeBatch() -> Data? {
+        if pending.isEmpty {
+            return nil
+        }
+        let total = pending.reduce(0) { $0 + $1.payload.count }
+        var payload = Data()
+        payload.reserveCapacity(total)
+        for message in pending {
+            payload.append(message.payload)
+        }
+        pending.removeAll(keepingCapacity: true)
+        Logger.debug("Transport batch: \(payload.count) bytes")
+        return payload
+    }
 
-        for attempt in 1...maxAttempts {
-            if fileDescriptor == nil {
-                do {
-                    try connect()
-                } catch {
-                    Logger.error("Transport connect failed (attempt \(attempt)): \(error)")
-                    if attempt < maxAttempts {
-                        try? await Task.sleep(nanoseconds: UInt64(500 * attempt * 1_000_000))
-                    }
-                    continue
+    private func pump() async {
+        var backoffMs: UInt64 = 500
+        while !isStopped && !Task.isCancelled {
+            guard let payload = takeBatch() else { return }
+            var sent = false
+            while !isStopped && !Task.isCancelled {
+                if sendOnce(payload) {
+                    sent = true
+                    backoffMs = 500
+                    break
                 }
+                try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
+                backoffMs = min(backoffMs * 2, 10_000)
             }
-
-            do {
-                try sendRaw(message)
-                Logger.debug("Transport sent \(message.count) bytes")
+            if !sent {
                 return
+            }
+        }
+    }
+
+    private func sendOnce(_ data: Data) -> Bool {
+        if fileDescriptor == nil {
+            do {
+                try connect()
             } catch {
-                Logger.error("Transport send failed (attempt \(attempt)): \(error)")
-                disconnect()
-                if attempt < maxAttempts {
-                    try? await Task.sleep(nanoseconds: UInt64(500 * attempt * 1_000_000))
-                }
+                Logger.error("Transport connect failed: \(error)")
+                return false
             }
         }
 
-        Logger.error("Dropped message after \(maxAttempts) retries")
+        do {
+            try sendRaw(data)
+            Logger.debug("Transport sent \(data.count) bytes")
+            return true
+        } catch {
+            Logger.error("Transport send failed: \(error)")
+            disconnect()
+            return false
+        }
     }
 
     private func sendRaw(_ data: Data) throws {
@@ -203,13 +257,24 @@ actor TransportClient {
             throw TransportError.notConnected
         }
 
-        let written = data.withUnsafeBytes { buffer in
-            guard let baseAddress = buffer.baseAddress else { return -1 }
-            return Darwin.send(fd, baseAddress, buffer.count, 0)
-        }
-
-        guard written == data.count else {
-            throw TransportError.writeFailed
+        var offset = 0
+        while offset < data.count {
+            let written = data.withUnsafeBytes { buffer -> Int in
+                guard let baseAddress = buffer.baseAddress else { return -1 }
+                return Darwin.send(
+                    fd,
+                    baseAddress.advanced(by: offset),
+                    data.count - offset,
+                    0
+                )
+            }
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                throw TransportError.writeFailed
+            }
         }
     }
 

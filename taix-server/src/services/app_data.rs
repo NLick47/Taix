@@ -1,4 +1,4 @@
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use tracing::{debug, info, warn};
 
 use crate::error::AppError;
@@ -61,7 +61,7 @@ impl AppDataService {
     }
 
     pub async fn create_app(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         req: CreateAppRequest,
     ) -> Result<AppModel, AppError> {
         info!("create_app: name={}", req.name);
@@ -69,7 +69,7 @@ impl AppDataService {
         if category_id > 0 {
             let cat_exists: Option<(i64,)> = sqlx::query_as("SELECT ID FROM CategoryModels WHERE ID = ?")
                 .bind(category_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
             if cat_exists.is_none() {
                 warn!("create_app: category_id={} not found, fallback to system category", category_id);
@@ -79,7 +79,7 @@ impl AppDataService {
         let category_id = if category_id > 0 {
             category_id
         } else {
-            CategoryService::get_system_category_id(pool).await?
+            CategoryService::get_system_category_id(&mut *conn).await?
         };
         let id = sqlx::query(
             r#"
@@ -92,17 +92,27 @@ impl AppDataService {
         .bind(&req.file)
         .bind(&req.icon_file)
         .bind(category_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?
         .last_insert_rowid();
 
-        Self::get_app(pool, id).await?.ok_or_else(|| {
+        let sql = format!(
+            "SELECT {cols} FROM AppModels a \
+             LEFT JOIN CategoryModels c ON a.CategoryID = c.ID \
+             WHERE a.ID = ?",
+            cols = APP_JOIN_COLS_SQL
+        );
+        let row: Option<AppJoinCols> = sqlx::query_as(&sql)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        row.and_then(|r| r.to_app_model()).ok_or_else(|| {
             AppError::Internal("Failed to create app".to_string())
         })
     }
 
     pub async fn update_app(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         id: i64,
         req: UpdateAppRequest,
     ) -> Result<(), AppError> {
@@ -111,7 +121,7 @@ impl AppDataService {
         if category_id > 0 {
             let cat_exists: Option<(i64,)> = sqlx::query_as("SELECT ID FROM CategoryModels WHERE ID = ?")
                 .bind(category_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
             if cat_exists.is_none() {
                 warn!("update_app: category_id={} not found, fallback to system category", category_id);
@@ -121,7 +131,7 @@ impl AppDataService {
         let category_id = if category_id > 0 {
             category_id
         } else {
-            CategoryService::get_system_category_id(pool).await?
+            CategoryService::get_system_category_id(&mut *conn).await?
         };
         let result = sqlx::query(
             r#"
@@ -137,7 +147,7 @@ impl AppDataService {
         .bind(&req.icon_file)
         .bind(category_id)
         .bind(id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
 
         if result.rows_affected() == 0 {
@@ -170,7 +180,7 @@ impl AppDataService {
     }
 
     pub async fn batch_update_category(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         req: crate::models::bundle::BatchCategoryRequest,
     ) -> Result<Vec<AppModel>, AppError> {
         debug!("batch_update_category: {} app(s) -> {}", req.app_ids.len(), req.category_id);
@@ -182,7 +192,7 @@ impl AppDataService {
         if category_id > 0 {
             let cat_exists: Option<(i64,)> = sqlx::query_as("SELECT ID FROM CategoryModels WHERE ID = ?")
                 .bind(category_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
             if cat_exists.is_none() {
                 warn!("batch_update_category: category_id={} not found, fallback to system category", category_id);
@@ -192,7 +202,7 @@ impl AppDataService {
         let category_id = if category_id > 0 {
             category_id
         } else {
-            CategoryService::get_system_category_id(pool).await?
+            CategoryService::get_system_category_id(&mut *conn).await?
         };
 
         // 分块避开 SQLite 变量数上限；UPDATE 单条完成
@@ -206,19 +216,19 @@ impl AppDataService {
                 sep.push_bind(id);
             }
             sep.push_unseparated(")");
-            qb.build().execute(pool).await?;
+            qb.build().execute(&mut *conn).await?;
         }
 
         let mut apps = Vec::with_capacity(req.app_ids.len());
         for chunk in req.app_ids.chunks(CHUNK) {
-            apps.extend(Self::get_apps_by_ids(pool, chunk).await?);
+            apps.extend(Self::get_apps_by_ids(conn, chunk).await?);
         }
         Ok(apps)
     }
 
     /// 按主键批量取应用（含分类联表），保持与 by-category 一致的行结构
     pub(crate) async fn get_apps_by_ids(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         ids: &[i64],
     ) -> Result<Vec<AppModel>, AppError> {
         if ids.is_empty() {
@@ -235,7 +245,7 @@ impl AppDataService {
         for id in ids {
             q = q.bind(*id);
         }
-        let rows = q.fetch_all(pool).await?;
+        let rows = q.fetch_all(&mut *conn).await?;
         Ok(rows.iter().filter_map(AppJoinCols::to_app_model).collect())
     }
 }

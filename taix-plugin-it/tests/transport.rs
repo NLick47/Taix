@@ -224,11 +224,12 @@ async fn start_server(data_dir: &Path, port: u16) -> anyhow::Result<ServerHandle
     std::env::remove_var("TAIX_WEBUI_DIR");
 
     let pool = taix_server::db::init_db(data_dir.join("data.db").to_str().unwrap(), "Asia/Shanghai").await?;
+    let writer = taix_server::db_writer::DbWriter::start(pool.clone()).await?;
     let config_service = Arc::new(ConfigService::new(data_dir));
     let (web_enabled_tx, _rx) = tokio::sync::watch::channel(false);
     let (tx, _rx2) = tokio::sync::broadcast::channel(64);
     let sentry_state = Arc::new(SentryState {
-        pool: pool.clone(),
+        writer: writer.clone(),
         is_sleep: tokio::sync::RwLock::new(false),
         tx,
         web_favicons_dir: data_dir.join("WebFavicons"),
@@ -240,6 +241,7 @@ async fn start_server(data_dir: &Path, port: u16) -> anyhow::Result<ServerHandle
 
     let app = taix_server::create_app(
         pool.clone(),
+        writer.clone(),
         config_service,
         web_enabled_tx,
         plugin_state.clone(),
@@ -253,6 +255,7 @@ async fn start_server(data_dir: &Path, port: u16) -> anyhow::Result<ServerHandle
     tokio::spawn(taix_server::pipe::start(
         sentry_state,
         pool.clone(),
+        writer.clone(),
         plugin_state.clone(),
     ));
     // 与 main.rs 同一接线：心跳看门狗（静默 → 空闲广播）

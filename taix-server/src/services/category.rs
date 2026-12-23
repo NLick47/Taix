@@ -1,4 +1,4 @@
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
@@ -99,7 +99,7 @@ impl CategoryService {
     }
 
     pub async fn create_category(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         req: CreateCategoryRequest,
     ) -> Result<CategoryModel, AppError> {
         info!("create_category: name={}", req.name);
@@ -114,11 +114,9 @@ impl CategoryService {
         .bind(&req.color)
         .bind(req.is_directory_match)
         .bind(&req.directories)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?
         .last_insert_rowid();
-
-        invalidate_category_cache().await;
 
         Ok(CategoryModel {
             id,
@@ -132,7 +130,7 @@ impl CategoryService {
     }
 
     pub async fn update_category(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         id: i64,
         req: UpdateCategoryRequest,
     ) -> Result<(), AppError> {
@@ -140,7 +138,7 @@ impl CategoryService {
         let existing: Option<CategoryModel> =
             sqlx::query_as("SELECT * FROM CategoryModels WHERE ID = ?")
                 .bind(id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
 
         let Some(existing) = existing else {
@@ -163,7 +161,7 @@ impl CategoryService {
             .bind(&req.icon_file)
             .bind(&req.color)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         } else {
             sqlx::query(
@@ -179,17 +177,15 @@ impl CategoryService {
             .bind(req.is_directory_match)
             .bind(&req.directories)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         }
-
-        invalidate_category_cache().await;
 
         Ok(())
     }
 
     pub async fn restore_system_category(
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         id: i64,
     ) -> Result<CategoryModel, AppError> {
         info!("restore_system_category: id={}", id);
@@ -197,7 +193,7 @@ impl CategoryService {
         let existing: Option<CategoryModel> =
             sqlx::query_as("SELECT * FROM CategoryModels WHERE ID = ?")
                 .bind(id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
 
         let Some(existing) = existing else {
@@ -215,10 +211,8 @@ impl CategoryService {
         .bind(crate::db::DEFAULT_ICON)
         .bind(crate::db::DEFAULT_COLOR)
         .bind(id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
-
-        invalidate_category_cache().await;
 
         Ok(CategoryModel {
             id,
@@ -231,15 +225,13 @@ impl CategoryService {
         })
     }
 
-    pub async fn delete_category(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
+    pub async fn delete_category(conn: &mut SqliteConnection, id: i64) -> Result<(), AppError> {
         info!("delete_category: id={}", id);
-
-        let mut tx = pool.begin().await?;
 
         let existing: Option<CategoryModel> =
             sqlx::query_as("SELECT * FROM CategoryModels WHERE ID = ?")
                 .bind(id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?;
 
         let Some(existing) = existing else {
@@ -253,34 +245,31 @@ impl CategoryService {
         let app_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM AppModels WHERE CategoryID = ?")
                 .bind(id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *conn)
                 .await?;
 
         if app_count > 0 {
             let system_category_id: i64 =
                 sqlx::query_scalar("SELECT ID FROM CategoryModels WHERE IsSystem = 1 LIMIT 1")
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut *conn)
                     .await?;
 
             sqlx::query("UPDATE AppModels SET CategoryID = ? WHERE CategoryID = ?")
                 .bind(system_category_id)
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
 
         sqlx::query("DELETE FROM CategoryModels WHERE ID = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-
-        tx.commit().await?;
-        invalidate_category_cache().await;
 
         Ok(())
     }
 
-    pub async fn match_category_by_path(pool: &SqlitePool, file_path: Option<&str>) -> Option<i64> {
+    pub async fn match_category_by_path(conn: &mut SqliteConnection, file_path: Option<&str>) -> Option<i64> {
         let file_path = file_path?;
         if file_path.is_empty() {
             return None;
@@ -293,7 +282,7 @@ impl CategoryService {
             }
         }
 
-        let categories = Self::get_categories(pool).await.ok()?;
+        let categories = Self::load_categories(conn).await.ok()?;
         let rules = build_match_rules(&categories);
         let result = match_against_rules(&rules, file_path);
 
@@ -303,13 +292,32 @@ impl CategoryService {
         result
     }
 
+    async fn load_categories(conn: &mut SqliteConnection) -> Result<Vec<CategoryModel>, AppError> {
+        let mut categories: Vec<CategoryModel> =
+            sqlx::query_as("SELECT * FROM CategoryModels WHERE IsSystem = 0")
+                .fetch_all(&mut *conn)
+                .await?;
+        let system: Option<CategoryModel> =
+            sqlx::query_as("SELECT * FROM CategoryModels WHERE IsSystem = 1 LIMIT 1")
+                .fetch_optional(&mut *conn)
+                .await?;
+        let result = if let Some(sys) = system {
+            let mut all = vec![sys];
+            all.append(&mut categories);
+            all
+        } else {
+            categories
+        };
+        Ok(result)
+    }
+
    
-    pub async fn apply_directory_match(pool: &SqlitePool, patterns: Option<Vec<String>>) -> Result<usize, AppError> {
+    pub async fn apply_directory_match(conn: &mut SqliteConnection, patterns: Option<Vec<String>>) -> Result<usize, AppError> {
         let rules = if let Some(ref p) = patterns {
             if p.is_empty() {
                 return Ok(0);
             }
-            let categories = Self::get_categories(pool).await?;
+            let categories = Self::load_categories(&mut *conn).await?;
             let category_map: std::collections::HashMap<i64, &CategoryModel> = categories
                 .iter()
                 .filter(|c| c.is_directory_match && !c.is_system)
@@ -336,7 +344,7 @@ impl CategoryService {
             }
             result
         } else {
-            let categories = Self::get_categories(pool).await?;
+            let categories = Self::load_categories(&mut *conn).await?;
             build_match_rules(&categories)
         };
 
@@ -347,7 +355,7 @@ impl CategoryService {
         let apps: Vec<(i64, Option<String>)> = sqlx::query_as(
             "SELECT ID, File FROM AppModels WHERE File IS NOT NULL"
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
         let mut to_update: Vec<(i64, i64)> = Vec::new();
@@ -363,7 +371,6 @@ impl CategoryService {
             return Ok(0);
         }
 
-        let mut tx = pool.begin().await?;
         let mut updated = 0usize;
         for (app_id, category_id) in &to_update {
             let result = sqlx::query(
@@ -372,13 +379,12 @@ impl CategoryService {
             .bind(category_id)
             .bind(app_id)
             .bind(category_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             if result.rows_affected() > 0 {
                 updated += 1;
             }
         }
-        tx.commit().await?;
 
         Ok(updated)
     }
