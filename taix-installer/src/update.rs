@@ -77,7 +77,7 @@ pub fn run_update(install_dir: Option<PathBuf>, _silent: bool) -> Result<()> {
 
     cli::show_step(3, 5, "解压更新文件...");
     cli::show_extracting();
-    sfx::extract_to(&install_dir)?;
+    sfx::extract_to(&install_dir, "安装程序无效")?;
     if let Err(e) = cleanup_legacy_dlls(&install_dir) {
         println!("[警告] 清理旧版动态库失败: {e}");
     }

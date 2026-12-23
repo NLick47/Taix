@@ -5,10 +5,39 @@ use std::path::Path;
 
 const PAYLOAD_MARKER: &[u8] = b"TAIX_PAYLOAD_END";
 
-pub fn extract_to(dest: &Path) -> Result<()> {
-    let payload = read_payload_from_exe()?;
+/// 定位 exe 末尾追加的负载区间，只读取文件尾元数据。
+fn locate_payload(file: &mut fs::File, invalid_msg: &str) -> Result<(u64, usize)> {
+    let file_size = file.seek(SeekFrom::End(0))?;
+    let metadata_size = (PAYLOAD_MARKER.len() + 8) as u64;
+
+    if file_size < metadata_size {
+        bail!("{invalid_msg}");
+    }
+
+    let marker_offset = file_size - metadata_size;
+    file.seek(SeekFrom::Start(marker_offset))?;
+
+    let mut marker_buf = [0u8; 16];
+    file.read_exact(&mut marker_buf)?;
+    if marker_buf != PAYLOAD_MARKER {
+        bail!("{invalid_msg}");
+    }
+
+    let mut size_buf = [0u8; 8];
+    file.read_exact(&mut size_buf)?;
+    let payload_size = u64::from_le_bytes(size_buf);
+
+    if payload_size == 0 || payload_size > marker_offset {
+        bail!("{invalid_msg}");
+    }
+
+    Ok((marker_offset - payload_size, payload_size as usize))
+}
+
+pub fn extract_to(dest: &Path, invalid_msg: &str) -> Result<()> {
+    let payload = read_payload_from_exe(invalid_msg)?;
     if payload.is_empty() {
-        bail!("安装程序无效");
+        bail!("{invalid_msg}");
     }
 
     fs::create_dir_all(dest)?;
@@ -25,33 +54,12 @@ pub fn extract_to(dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_payload_from_exe() -> Result<Vec<u8>> {
+fn read_payload_from_exe(invalid_msg: &str) -> Result<Vec<u8>> {
     let exe_path = std::env::current_exe()?;
     let mut file = fs::File::open(&exe_path)?;
 
-    let file_size = file.seek(SeekFrom::End(0))? as usize;
-    let metadata_size = PAYLOAD_MARKER.len() + 8;
-
-    if file_size < metadata_size {
-        bail!("安装程序无效");
-    }
-
-    let marker_offset = file_size - metadata_size;
-    file.seek(SeekFrom::Start(marker_offset as u64))?;
-
-    let mut marker_buf = [0u8; 16];
-    file.read_exact(&mut marker_buf)?;
-
-    if marker_buf != PAYLOAD_MARKER {
-        bail!("安装程序无效");
-    }
-
-    let mut size_buf = [0u8; 8];
-    file.read_exact(&mut size_buf)?;
-    let payload_size = u64::from_le_bytes(size_buf) as usize;
-
-    let payload_start = marker_offset - payload_size;
-    file.seek(SeekFrom::Start(payload_start as u64))?;
+    let (payload_start, payload_size) = locate_payload(&mut file, invalid_msg)?;
+    file.seek(SeekFrom::Start(payload_start))?;
 
     let mut payload = vec![0u8; payload_size];
     file.read_exact(&mut payload)?;
@@ -60,5 +68,11 @@ fn read_payload_from_exe() -> Result<Vec<u8>> {
 }
 
 pub fn has_payload() -> bool {
-    read_payload_from_exe().is_ok()
+    let Ok(exe_path) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(mut file) = fs::File::open(&exe_path) else {
+        return false;
+    };
+    locate_payload(&mut file, "").is_ok()
 }

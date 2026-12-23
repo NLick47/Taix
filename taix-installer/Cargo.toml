@@ -1,3 +1,5 @@
+cargo-features = ["panic-immediate-abort"]
+
 [package]
 name = "taix-installer"
 version = "0.2.0"
@@ -9,31 +11,14 @@ gui = []
 cli = []
 
 [dependencies]
-tao = "0.30"
-wry = "0.48"
 sevenz-rust2 = { version = "0.21", features = ["util"] }
 anyhow = "1"
 dirs = "5"
 console = "0.15"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Threading",
-    "Win32_Graphics_Dwm",
-    "Win32_UI_Shell",
-    "Win32_System_Com",
-    "Win32_Globalization",
-]}
-
-[dependencies.image]
-version = "0.25"
-default-features = false
-features = ["png"]
+# 关闭 windui 默认 feature（svg/d2d/wayland/i18n）以缩小体积；文案由本安装器维护。
+windui = { git = "https://github.com/NLick47/wind-ui-rust", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
@@ -42,5 +27,6 @@ embed-resource = "3"
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# 需要 nightly + rust-src 与 build-std（见 build-installer.sh），去掉 panic 消息/格式化代码。
+panic = "immediate-abort"
 strip = true

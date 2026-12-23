@@ -1,35 +1,53 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+//! 安装器图形界面（windui 原生控件）。
+
 use std::thread;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
 use anyhow::Result;
-use image::GenericImageView;
-use serde::Deserialize;
-use tao::event::WindowEvent;
-use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
-#[cfg(target_os = "windows")]
-use tao::platform::windows::WindowExtWindows;
-use tao::window::Icon;
-use tao::window::WindowBuilder;
-#[cfg(target_os = "windows")]
-use wry::WebContext;
-use wry::WebViewBuilder;
+use windui::prelude::*;
 
-use crate::i18n::I18n;
+use crate::i18n::{Action, I18n};
 use crate::install::cleanup_legacy_dlls;
 use crate::platform;
 use crate::platform::restore_backup;
-#[cfg(target_os = "windows")]
-use crate::platform::CREATE_NO_WINDOW;
 use crate::sfx;
 
-const WINDOW_WIDTH: f64 = 660.0;
-const WINDOW_HEIGHT: f64 = 480.0;
+const WINDOW_WIDTH: i32 = 660;
+const WINDOW_HEIGHT: i32 = 480;
 
-#[derive(Debug)]
+const BG: u32 = 0xF7F7FA;
+const TEXT: u32 = 0x1F1F1F;
+const TEXT_SECONDARY: u32 = 0x6B6B6B;
+const TEXT_MUTED: u32 = 0x9A9A9A;
+const PRIMARY: u32 = 0x0078D4;
+const SUCCESS: u32 = 0x4CAF50;
+const ERROR: u32 = 0xE53935;
+const TITLE_BUTTON: u32 = 0x60656B;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../resources/app_icon.png");
+const GITHUB_URL: &str = "https://github.com/NLick47/Taix";
+
+const LICENSE_TEXT: &str = "Copyright (c) 2024 to_mo_to\n\n\
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\n\
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\n\
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    Ready,
+    Busy,
+    Error,
+}
+
+impl StatusKind {
+    fn color(self) -> Color {
+        match self {
+            StatusKind::Ready => Color::hex(SUCCESS),
+            StatusKind::Busy => Color::hex(PRIMARY),
+            StatusKind::Error => Color::hex(ERROR),
+        }
+    }
+}
+
 enum InstEvent {
     Progress {
         step: u32,
@@ -40,397 +58,737 @@ enum InstEvent {
     Extracting,
     Complete(String),
     Error(String),
-    StatusResponse {
-        has_payload: bool,
-        existing_install: Option<String>,
-        default_dir: String,
-    },
-    DirSelected(Option<String>),
-    Close,
     WorkerDone,
 }
 
-#[derive(Deserialize)]
-struct IpcMessage {
-    cmd: String,
-    payload: Option<serde_json::Value>,
-    #[serde(default)]
-    lang: Option<String>,
+#[derive(Clone, Copy)]
+struct Ui {
+    action: Signal<Action>,
+    action_label: Signal<String>,
+    busy: Signal<bool>,
+    can_primary: Signal<bool>,
+    finished: Signal<bool>,
+    status_kind: Signal<StatusKind>,
+    status_text: Signal<String>,
+    show_secondary: Signal<bool>,
+    show_error: Signal<bool>,
+    error_text: Signal<String>,
+    show_progress: Signal<bool>,
+    progress_title: Signal<String>,
+    progress: Signal<f32>,
+    progress_step: Signal<String>,
+    progress_pct: Signal<String>,
+    log: Signal<String>,
+    show_finish: Signal<bool>,
+    finish_title: Signal<String>,
+    finish_desc: Signal<String>,
+    dir: Signal<String>,
+    confirm_close: Signal<bool>,
+    show_license: Signal<bool>,
 }
 
-fn frontend_html() -> &'static str {
-    include_str!("../../frontend/index.html")
-}
-
-fn get_window_title() -> String {
-    // 检测系统语言
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Globalization::GetUserDefaultUILanguage;
-        let lang_id = unsafe { GetUserDefaultUILanguage() };
-        // LANG_CHINESE = 0x04 (primary language ID)
-        let primary_lang = lang_id & 0x3FF;
-        if primary_lang == 0x04 {
-            return "Taix 安装程序".to_string();
+fn append_log(log: Signal<String>, line: &str) {
+    log.update(|s| {
+        if !s.is_empty() {
+            s.push('\n');
         }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let lang = std::env::var("LANG")
-            .or_else(|_| std::env::var("LC_ALL"))
-            .or_else(|_| std::env::var("LC_MESSAGES"))
-            .unwrap_or_default();
-        if lang.to_lowercase().starts_with("zh") {
-            return "Taix 安装程序".to_string();
-        }
-    }
-
-    "Taix Installer".to_string()
-}
-
-fn load_icon() -> Option<Icon> {
-    let png_data = include_bytes!("../../resources/app_icon.png");
-    let img = image::load_from_memory(png_data).ok()?;
-    let (w, h) = img.dimensions();
-    let rgba = img.to_rgba8().into_raw();
-    Icon::from_rgba(rgba, w, h).ok()
-}
-
-/// GUI 子系统没有控制台，panic=abort 也不会展开；初始化失败必须显式告知用户。
-fn show_fatal_and_exit(msg: &str, hwnd: isize) -> ! {
-    #[cfg(not(target_os = "windows"))]
-    let _ = hwnd;
-
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-
-        // SAFETY: hwnd 由 WindowExtWindows::hwnd() 转成指针大小整数再转回，HSTRING 临时值
-        // 的生命周期覆盖本次调用；MessageBoxW 只在调用期间使用这些参数。
-        unsafe {
-            let _ = MessageBoxW(
-                Some(HWND(hwnd as *mut std::ffi::c_void)),
-                &windows::core::HSTRING::from(msg),
-                &windows::core::HSTRING::from("Taix 安装程序"),
-                MB_ICONERROR | MB_OK,
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    eprintln!("{msg}");
-
-    std::process::exit(1)
-}
-
-pub fn run_gui() {
-    let event_loop: EventLoop<InstEvent> = EventLoopBuilder::<InstEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-
-    let window = WindowBuilder::new()
-        .with_title(get_window_title())
-        .with_inner_size(tao::dpi::LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
-        .with_resizable(false)
-        .with_decorations(true)
-        .with_window_icon(load_icon())
-        .build(&event_loop)
-        .unwrap_or_else(|e| show_fatal_and_exit(&format!("无法创建安装窗口：{e}"), 0));
-
-    // 居中窗口（需要考虑 scale_factor）
-    if let Some(monitor) = window.primary_monitor() {
-        let monitor_size = monitor.size(); // Physical size
-        let scale_factor = monitor.scale_factor();
-
-        // 转换为 logical 尺寸
-        let monitor_width_logical = monitor_size.width as f64 / scale_factor;
-        let monitor_height_logical = monitor_size.height as f64 / scale_factor;
-
-        // 计算居中位置
-        let x = (monitor_width_logical - WINDOW_WIDTH) / 2.0;
-        let y = (monitor_height_logical - WINDOW_HEIGHT) / 2.0;
-
-        window.set_outer_position(tao::dpi::LogicalPosition::new(x, y));
-    }
-
-    #[cfg(target_os = "windows")]
-    apply_window_style(&window);
-
-    #[cfg(target_os = "windows")]
-    let hwnd = window.hwnd();
-    #[cfg(not(target_os = "windows"))]
-    let hwnd = 0isize;
-
-    let worker_running = Arc::new(AtomicBool::new(false));
-
-    // WebView2 默认把用户数据文件夹建在 Setup.exe 同目录（*.WebView2\EBWebView）：
-    // 只读目录会导致启动失败，且会在下载目录留下永不清理的残留。
-    // 改为本次运行唯一的临时 UDF，并由独立进程在退出时删除，不留下持久缓存。
-    #[cfg(target_os = "windows")]
-    let mut web_context = {
-        // 绝不能传 None：wry 会回退到默认 UDF，即 Setup.exe 旁边的 EBWebView。
-        let Some((dir, run_id)) = platform::create_webview_run_dir() else {
-            show_fatal_and_exit("无法创建临时 WebView 数据目录，无法初始化 WebView。", hwnd)
-        };
-        // 在 build() 之前 spawn，让子进程尽量在父进程存活时拿到进程句柄；
-        // 若父进程随后快速退出导致句柄获取失败，则跳过清理（best-effort，不再重试/补删）。
-        // spawn 失败同样只意味着临时目录残留，不应阻止安装。
-        if let Err(e) = platform::spawn_webview_cache_cleanup(&run_id) {
-            let _ = e;
-        }
-        WebContext::new(Some(dir))
-    };
-
-    // Windows 上 wry 在 build 时读取 data_directory；WebContext 无需比 WebView 活得久。
-    // （wry 的保活警告针对 macOS 自定义协议，本程序不使用。）
-
-    // wry 0.48 的 with_web_context 是关联构造函数，不是可链式调用的方法
-    #[cfg(target_os = "windows")]
-    let builder = WebViewBuilder::with_web_context(&mut web_context);
-    #[cfg(not(target_os = "windows"))]
-    let builder = WebViewBuilder::new();
-
-    let webview = builder
-        .with_background_color((247, 247, 250, 255))
-        .with_html(frontend_html())
-        .with_navigation_handler(|uri| {
-            let url = uri.to_string();
-            if url.starts_with("https://") || url.starts_with("http://") {
-                #[cfg(target_os = "windows")]
-                unsafe {
-                    use windows::Win32::UI::Shell::ShellExecuteW;
-                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-                    let _ = ShellExecuteW(
-                        None,
-                        None,
-                        &windows::core::HSTRING::from(&url),
-                        None,
-                        None,
-                        SW_SHOW,
-                    );
-                }
-                false
-            } else {
-                true
-            }
-        })
-        .with_ipc_handler({
-            let proxy = proxy.clone();
-            let worker_running = worker_running.clone();
-            let hwnd_ipc = hwnd;
-            move |req| {
-                let body = req.body();
-                let parsed: IpcMessage = match serde_json::from_str(body) {
-                    Ok(m) => m,
-                    Err(_) => return,
-                };
-                handle_ipc(parsed, &proxy, &worker_running, hwnd_ipc);
-            }
-        })
-        .build(&window)
-        .unwrap_or_else(|e| {
-            show_fatal_and_exit(
-                &format!(
-                    "无法初始化安装界面：{e}\n请确认 WebView2 Runtime 可用或数据目录未被占用。"
-                ),
-                hwnd,
-            )
-        });
-
-    event_loop.run(move |event, _target, control_flow| {
-        *control_flow = ControlFlow::Wait;
-
-        match event {
-            tao::event::Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                if worker_running.load(Ordering::SeqCst) {
-                    let _ = webview.evaluate_script(
-                        "window.onRustMessage(JSON.stringify({type:'confirm_close'}))",
-                    );
-                } else {
-                    *control_flow = ControlFlow::Exit;
-                }
-            }
-            tao::event::Event::WindowEvent {
-                event: WindowEvent::Moved(_),
-                ..
-            } => {}
-            tao::event::Event::UserEvent(evt) => match evt {
-                InstEvent::Close => {
-                    *control_flow = ControlFlow::Exit;
-                }
-                InstEvent::WorkerDone => {
-                    worker_running.store(false, Ordering::SeqCst);
-                }
-                InstEvent::Progress {
-                    step,
-                    total,
-                    message,
-                } => {
-                    let json = serde_json::json!({
-                        "type": "progress",
-                        "step": step,
-                        "total": total,
-                        "message": message
-                    });
-                    let _ = webview
-                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
-                }
-                InstEvent::StatusText(msg) => {
-                    let json = serde_json::json!({
-                        "type": "status_text",
-                        "message": msg
-                    });
-                    let _ = webview
-                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
-                }
-                InstEvent::Extracting => {
-                    let _ = webview.evaluate_script(
-                        "window.onRustMessage(JSON.stringify({type:'extracting'}))",
-                    );
-                }
-                InstEvent::Complete(msg) => {
-                    let json = serde_json::json!({
-                        "type": "complete",
-                        "message": msg
-                    });
-                    let _ = webview
-                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
-                }
-                InstEvent::Error(msg) => {
-                    let json = serde_json::json!({
-                        "type": "error",
-                        "message": msg
-                    });
-                    let _ = webview
-                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
-                }
-                InstEvent::StatusResponse {
-                    has_payload,
-                    existing_install,
-                    default_dir,
-                } => {
-                    let json = serde_json::json!({
-                        "type": "status",
-                        "has_payload": has_payload,
-                        "existing_install": existing_install,
-                        "default_dir": default_dir
-                    });
-                    let _ = webview
-                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
-                }
-                InstEvent::DirSelected(path) => {
-                    let json = serde_json::json!({
-                        "type": "dir_selected",
-                        "path": path
-                    });
-                    let _ = webview
-                        .evaluate_script(&format!("window.onRustMessage({})", json.to_string()));
-                }
-            },
-            _ => {}
-        }
+        s.push_str(line);
     });
 }
 
-fn handle_ipc(
-    msg: IpcMessage,
-    proxy: &EventLoopProxy<InstEvent>,
-    worker_running: &Arc<AtomicBool>,
-    hwnd: isize,
-) {
-    let lang = msg.lang.as_deref();
-
-    match msg.cmd.as_str() {
-        "get_status" => {
-            let has_payload = sfx::has_payload();
-            let existing_install =
-                platform::read_install_location().map(|p| p.to_string_lossy().to_string());
-            let default_dir = <() as platform::Platform>::default_install_dir()
-                .to_string_lossy()
-                .to_string();
-
-            let _ = proxy.send_event(InstEvent::StatusResponse {
-                has_payload,
-                existing_install,
-                default_dir,
-            });
+fn app_icon() -> IconSource {
+    if let Ok(img) = Image::from_png_bytes(APP_ICON_PNG) {
+        if let Some(icon) = WindowIcon::from_rgba(img.width(), img.height(), img.to_rgba()) {
+            return icon.into();
         }
-        "install" | "update" | "uninstall" => {
-            let dir = msg
-                .payload
-                .and_then(|p| p.get("dir").and_then(|v| v.as_str().map(String::from)));
-            let cmd = msg.cmd.clone();
-            let proxy = proxy.clone();
-            let worker_running = worker_running.clone();
-            let i18n_clone = I18n::new(lang);
-            worker_running.store(true, Ordering::SeqCst);
+    }
+    brand_icon()
+}
 
-            thread::spawn(move || {
-                let result = match cmd.as_str() {
-                    "install" => run_install_with_progress(dir, &proxy, &i18n_clone),
-                    "update" => run_update_with_progress(dir, &proxy, &i18n_clone),
-                    "uninstall" => run_uninstall_with_progress(dir, &proxy, &i18n_clone),
-                    _ => Err(anyhow::anyhow!("Unknown operation")),
-                };
+fn installer_theme() -> Theme {
+    let mut t = Theme::default();
+    t.palette.accent = Color::hex(PRIMARY);
+    t.palette.accent_hover = Color::hex(0x106EBE);
+    t.palette.accent_active = Color::hex(0x0B5A9E);
+    t.palette.accent_text = Some(Color::hex(PRIMARY));
+    t.palette.on_accent = Color::WHITE;
+    t.palette.bg = Color::hex(BG);
+    t.palette.surface = Color::WHITE;
+    t.palette.surface_alt = Color::hex(0xF2F2F6);
+    t.palette.text = Color::hex(TEXT);
+    t.palette.text_muted = Color::hex(TEXT_SECONDARY);
+    t.palette.text_subtle = Color::hex(TEXT_MUTED);
+    t.palette.text_disabled = Color::hex(0xAEAEB2);
+    t.palette.border = Color::rgba(0, 0, 0, 26);
+    t.palette.divider = Color::rgba(0, 0, 0, 15);
+    t.palette.track = Color::hex(0xE8E8ED);
+    t.palette.placeholder = Color::hex(TEXT_MUTED);
+    t.palette.danger = Color::hex(ERROR);
+    t.palette.success = Color::hex(SUCCESS);
 
-                match result {
-                    Ok(msg) => {
-                        let _ = proxy.send_event(InstEvent::Complete(msg));
-                    }
-                    Err(e) => {
-                        let _ = proxy.send_event(InstEvent::Error(format!("{}", e)));
-                    }
-                }
-                let _ = proxy.send_event(InstEvent::WorkerDone);
-            });
-        }
-        "browse_dir" => {
-            let default = msg
-                .payload
-                .and_then(|p| p.get("default").and_then(|v| v.as_str().map(String::from)))
-                .unwrap_or_default();
+    t.metrics.control_h = 34;
+    t.metrics.control_h_sm = 30;
+    t.metrics.corner_md = 6.0;
+    t.metrics.corner_lg = 10.0;
 
-            let selected = browse_folder(&default, hwnd);
-            let _ = proxy.send_event(InstEvent::DirSelected(selected));
-        }
-        "open_link" => {
-            let url = msg
-                .payload
-                .and_then(|p| p.get("url").and_then(|v| v.as_str().map(String::from)))
-                .unwrap_or_default();
-            if !url.is_empty() {
-                #[cfg(target_os = "windows")]
-                unsafe {
-                    use windows::Win32::UI::Shell::ShellExecuteW;
-                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-                    let _ = ShellExecuteW(
-                        None,
-                        None,
-                        &windows::core::HSTRING::from(&url),
-                        None,
-                        None,
-                        SW_SHOW,
-                    );
-                }
+    t.button.corner = Some(6.0);
+
+    t.progress.track = Some(Color::hex(0xE8E8ED));
+    t.progress.fill = Some(Color::hex(PRIMARY));
+
+    t.link.color = Some(Color::hex(TEXT_MUTED));
+    t.link.hover = Some(Color::hex(TEXT_SECONDARY));
+    t.link.pressed = Some(Color::hex(TEXT));
+
+    t.modal.scrim = Some(Color::rgba(0, 0, 0, 96));
+    t
+}
+
+fn start_action(kind: Action, ui: Ui, i18n: I18n, tx: Sender<InstEvent>) {
+    if ui.busy.get() {
+        return;
+    }
+
+    ui.busy.set(true);
+    ui.action.set(kind);
+    ui.action_label.set(i18n.action_label(kind).to_string());
+    ui.finished.set(false);
+    ui.show_error.set(false);
+    ui.show_secondary.set(false);
+    ui.show_finish.set(false);
+    ui.show_progress.set(true);
+    ui.error_text.set(String::new());
+    ui.log.set(String::new());
+    ui.progress.set(0.0);
+    ui.progress_pct.set(String::from("0%"));
+    ui.progress_step.set(String::new());
+    ui.can_primary.set(false);
+    ui.progress_title.set(i18n.progress_title(kind).to_string());
+    ui.status_kind.set(StatusKind::Busy);
+
+    let dir = ui.dir.get();
+    let dir = if dir.trim().is_empty() {
+        None
+    } else {
+        Some(dir)
+    };
+
+    thread::spawn(move || {
+        let result = match kind {
+            Action::Install => run_install_with_progress(dir, &tx, i18n),
+            Action::Update => run_update_with_progress(dir, &tx, i18n),
+            Action::Uninstall => run_uninstall_with_progress(dir, &tx, i18n),
+        };
+        match result {
+            Ok(msg) => {
+                let _ = tx.send(InstEvent::Complete(msg));
+            }
+            Err(e) => {
+                let _ = tx.send(InstEvent::Error(format!("{e}")));
             }
         }
-        "close" => {
-            let _ = proxy.send_event(InstEvent::Close);
+        let _ = tx.send(InstEvent::WorkerDone);
+    });
+}
+
+pub fn run_gui() {
+    let i18n = I18n::detect();
+
+    let has_payload = sfx::has_payload();
+    let existing_install = platform::read_install_location();
+    let default_dir = <() as platform::Platform>::default_install_dir();
+    let installed = existing_install.is_some();
+    let initial_dir = existing_install.as_ref().cloned().unwrap_or(default_dir);
+
+    let initial_status = if !has_payload {
+        (StatusKind::Error, i18n.status_invalid().to_string())
+    } else if let Some(ref path) = existing_install {
+        (
+            StatusKind::Ready,
+            i18n.status_installed(&path.to_string_lossy()),
+        )
+    } else {
+        (StatusKind::Ready, i18n.status_ready_install().to_string())
+    };
+
+    let initial_action = if installed {
+        Action::Update
+    } else {
+        Action::Install
+    };
+
+    let ui = Ui {
+        action: signal(initial_action),
+        action_label: signal(i18n.action_label(initial_action).to_string()),
+        busy: signal(false),
+        can_primary: signal(has_payload),
+        finished: signal(false),
+        status_kind: signal(initial_status.0),
+        status_text: signal(initial_status.1),
+        show_secondary: signal(installed),
+        show_error: signal(false),
+        error_text: signal(String::new()),
+        show_progress: signal(false),
+        progress_title: signal(String::new()),
+        progress: signal(0.0f32),
+        progress_step: signal(String::new()),
+        progress_pct: signal(String::from("0%")),
+        log: signal(String::new()),
+        show_finish: signal(false),
+        finish_title: signal(String::new()),
+        finish_desc: signal(String::new()),
+        dir: signal(initial_dir.to_string_lossy().into_owned()),
+        confirm_close: signal(false),
+        show_license: signal(false),
+    };
+
+    let mut app = App::new(i18n.window_title(), WINDOW_WIDTH, WINDOW_HEIGHT)
+        .icon(app_icon())
+        .theme(installer_theme())
+        .frameless()
+        .system_menu(false)
+        .resizable(false)
+        .centered()
+        .bg(Color::hex(BG));
+
+    let tx = app.channel::<InstEvent>(move |_ctx, evt| match evt {
+        InstEvent::Progress {
+            step,
+            total,
+            message,
+        } => {
+            let pct = if total > 0 {
+                ((step as f32 * 100.0 / total as f32).round() as u32).clamp(5, 100)
+            } else {
+                5
+            };
+            ui.progress.set(pct as f32 / 100.0);
+            ui.progress_pct.set(format!("{pct}%"));
+            ui.progress_step.set(i18n.step_counter(step, total));
+            append_log(ui.log, &format!("[{step}/{total}] {message}"));
         }
-        "force_close" => {
-            let _ = proxy.send_event(InstEvent::Close);
+        InstEvent::StatusText(message) => append_log(ui.log, &message),
+        InstEvent::Extracting => append_log(ui.log, i18n.progress_extracting()),
+        InstEvent::Complete(message) => {
+            let action = ui.action.get();
+            ui.progress.set(1.0);
+            ui.progress_pct.set(String::from("100%"));
+            ui.show_progress.set(false);
+            ui.finish_title.set(i18n.complete_title(action).to_string());
+            ui.finish_desc.set(message);
+            ui.show_finish.set(true);
+            ui.finished.set(true);
+            ui.busy.set(false);
+            ui.can_primary.set(true);
+            ui.action_label.set(i18n.action_finish().to_string());
+            ui.status_kind.set(StatusKind::Ready);
+            ui.status_text.set(i18n.status_done(action).to_string());
         }
-        _ => {}
-    }
+        InstEvent::Error(message) => {
+            ui.error_text.set(message);
+            ui.show_error.set(true);
+            ui.busy.set(false);
+            ui.can_primary.set(true);
+            ui.action_label.set(i18n.action_retry().to_string());
+            ui.status_kind.set(StatusKind::Error);
+            ui.status_text.set(i18n.error_title().to_string());
+        }
+        InstEvent::WorkerDone => {
+            ui.busy.set(false);
+        }
+    });
+
+    let confirm_close = ui.confirm_close;
+    let busy = ui.busy;
+    app = app.on_close_request(move |ctx| {
+        if busy.get() {
+            confirm_close.set(true);
+            ctx.mark_dirty_all();
+            false
+        } else {
+            true
+        }
+    });
+
+    let ui_tree = build_ui(i18n, ui, tx, installed);
+    app.content(ui_tree).run();
+}
+
+fn build_ui(i18n: I18n, ui: Ui, tx: Sender<InstEvent>, installed: bool) -> Element {
+    let titlebar = Element::row()
+        .width_match()
+        .height(36)
+        .cross(Align::Stretch)
+        .window_drag()
+        .child(
+            Element::row()
+                .cross(Align::Center)
+                .padding_xy(14, 0)
+                .spacing(8)
+                .child(Element::image_bytes(APP_ICON_PNG).size(16, 16))
+                .child(
+                    Element::label(i18n.window_title())
+                        .font_size(12.0)
+                        .fg(Color::hex(TEXT_SECONDARY)),
+                ),
+        )
+        .child(Element::flex_spacer())
+        .child(Element::window_button(WindowButtonKind::Minimize).fg(Color::hex(TITLE_BUTTON)))
+        .child(Element::window_button(WindowButtonKind::Close).fg(Color::hex(TITLE_BUTTON)));
+
+    let brand = Element::stack().width(140).child(
+        Element::col()
+            .width_match()
+            .cross(Align::Center)
+            .spacing(10)
+            .padding_edges(Insets::new(0, 0, 0, 14))
+            .child(
+                Element::stack()
+                    .size(72, 72)
+                    .corner(18.0)
+                    .bg(Color::hex(0xE8E8ED))
+                    .shadow(Shadow::new(0.0, 6.0, 20.0, Color::rgba(0, 120, 212, 76)))
+                    .child(
+                        Element::image_bytes(APP_ICON_PNG)
+                            .size(36, 36)
+                            .align(Align::Center),
+                    ),
+            )
+            .child(
+                Element::label("Taix")
+                    .font_size(20.0)
+                    .font_weight(650)
+                    .fg(Color::hex(TEXT)),
+            )
+            .child(
+                Element::label(i18n.brand_desc())
+                    .font_size(12.0)
+                    .line_height(1.4)
+                    .fg(Color::hex(TEXT_SECONDARY))
+                    .width_match()
+                    .text_align(Align::Center),
+            )
+            .align(Align::Center),
+    );
+
+    let path_group = Element::col()
+        .width_match()
+        .spacing(6)
+        .margin_edges(Insets::new(0, 0, 0, 6))
+        .child(
+            Element::label(i18n.path_label())
+                .font_size(11.0)
+                .font_weight(550)
+                .fg(Color::hex(TEXT_MUTED))
+                .width_match(),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .spacing(6)
+                .child(
+                    // 只读展示框：避开 TextInput 内置的固定语言右键菜单。
+                    Element::row()
+                        .weight(1.0)
+                        .height(34)
+                        .cross(Align::Center)
+                        .padding_xy(12, 0)
+                        .bg_when(move || {
+                            if installed || ui.busy.get() {
+                                Color::hex(0xF2F2F6)
+                            } else {
+                                Color::WHITE
+                            }
+                        })
+                        .border(Color::rgba(0, 0, 0, 20), 1)
+                        .corner(6.0)
+                        .opacity_when(move || {
+                            if installed || ui.busy.get() {
+                                0.55
+                            } else {
+                                1.0
+                            }
+                        })
+                        .child(
+                            Element::label(ui.dir)
+                                .font_size(13.0)
+                                .fg(Color::hex(TEXT))
+                                .width_match()
+                                .max_lines(1)
+                                .truncate(Truncate::End)
+                                .tooltip(ui.dir),
+                        ),
+                )
+                .child({
+                    let dir = ui.dir;
+                    Element::button("…")
+                        .font_size(14.0)
+                        .outline_soft()
+                        .neutral()
+                        .size(34, 34)
+                        .tooltip(i18n.browse())
+                        .visible_when(move || !installed)
+                        .enabled_when(move || !ui.busy.get())
+                        .on_click(move |ctx| {
+                            let mut dialog = PickDialog::new().title(i18n.browse_title());
+                            let current = dir.get();
+                            if !current.is_empty() {
+                                let path = std::path::PathBuf::from(current);
+                                if path.is_dir() {
+                                    dialog = dialog.directory(path);
+                                }
+                            }
+                            ctx.request_pick_folder(dialog, move |picked| {
+                                if let Some(path) = picked {
+                                    dir.set(path.to_string_lossy().into_owned());
+                                }
+                            });
+                        })
+                }),
+        );
+
+    let primary_tx = tx.clone();
+    let button_row = Element::row()
+        .width_match()
+        .spacing(8)
+        .margin_edges(Insets::new(0, 16, 0, 0))
+        .child(
+            Element::button(ui.action_label)
+                .font_size(13.0)
+                .font_weight(550)
+                .height(36)
+                .weight(1.0)
+                .enabled_signal(ui.can_primary)
+                .on_click(move |ctx| {
+                    if ui.busy.get() {
+                        return;
+                    }
+                    if ui.finished.get() {
+                        ctx.force_close();
+                        return;
+                    }
+                    start_action(ui.action.get(), ui, i18n, primary_tx.clone());
+                }),
+        )
+        .child(
+            Element::button(i18n.action_uninstall())
+                .font_size(13.0)
+                .font_weight(550)
+                .height(36)
+                .outline_soft()
+                .neutral()
+                .visible_signal(ui.show_secondary)
+                .on_click(move |_| {
+                    if ui.busy.get() {
+                        return;
+                    }
+                    start_action(Action::Uninstall, ui, i18n, tx.clone());
+                }),
+        );
+
+    let status_kind = ui.status_kind;
+    let status_row = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(6)
+        .margin_edges(Insets::new(0, 12, 0, 0))
+        .child(
+            Element::leaf()
+                .size(6, 6)
+                .corner(3.0)
+                .bg_when(move || status_kind.get().color()),
+        )
+        .child(
+            Element::label(ui.status_text)
+                .font_size(12.0)
+                .fg(Color::hex(TEXT_SECONDARY))
+                .weight(1.0)
+                .max_lines(1)
+                .truncate(Truncate::End),
+        );
+
+    let error_bar = Element::label(ui.error_text)
+        .font_size(12.0)
+        .line_height(1.5)
+        .fg(Color::hex(ERROR))
+        .width_match()
+        .padding_xy(12, 7)
+        .bg(Color::rgba(229, 57, 53, 15))
+        .border(Color::rgba(229, 57, 53, 31), 1)
+        .corner(6.0)
+        .margin_edges(Insets::new(0, 8, 0, 0))
+        .visible_signal(ui.show_error);
+
+    let progress_section = Element::col()
+        .width_match()
+        .margin_edges(Insets::new(0, 12, 0, 0))
+        .visible_signal(ui.show_progress)
+        .child(
+            Element::label(ui.progress_title)
+                .font_size(13.0)
+                .font_weight(600)
+                .fg(Color::hex(TEXT))
+                .width_match()
+                .margin_edges(Insets::new(0, 0, 0, 8)),
+        )
+        .child(Element::progress(ui.progress).width_match())
+        .child(
+            Element::row()
+                .width_match()
+                .cross(Align::Center)
+                .margin_edges(Insets::new(0, 4, 0, 8))
+                .child(
+                    Element::label(ui.progress_step)
+                        .font_size(11.0)
+                        .fg(Color::hex(TEXT_MUTED))
+                        .weight(1.0),
+                )
+                .child(
+                    Element::label(ui.progress_pct)
+                        .font_size(13.0)
+                        .font_weight(550)
+                        .fg(Color::hex(PRIMARY)),
+                ),
+        )
+        .child(
+            Element::scroll()
+                .width_match()
+                .height(52)
+                .bg(Color::hex(0xF2F2F6))
+                .corner(6.0)
+                .padding_edges(Insets::new(10, 6, 10, 6))
+                .stick_to_bottom(true)
+                .child(
+                    Element::label(ui.log)
+                        .font_size(11.0)
+                        .line_height(1.6)
+                        .fg(Color::hex(TEXT_SECONDARY))
+                        .width_match(),
+                ),
+        );
+
+    let finish_section = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(14)
+        .padding_edges(Insets::new(16, 14, 16, 14))
+        .bg(Color::rgba(76, 175, 80, 20))
+        .border(Color::rgba(76, 175, 80, 38), 1)
+        .corner(10.0)
+        .margin_edges(Insets::new(0, 12, 0, 0))
+        .visible_signal(ui.show_finish)
+        .child(
+            Element::stack()
+                .size(42, 42)
+                .corner(21.0)
+                .bg(Color::hex(SUCCESS))
+                .shadow(Shadow::new(0.0, 3.0, 10.0, Color::rgba(76, 175, 80, 64)))
+                .child(
+                    Element::label("✓")
+                        .font_size(18.0)
+                        .font_weight(700)
+                        .fg(Color::WHITE)
+                        .align(Align::Center),
+                ),
+        )
+        .child(
+            Element::col()
+                .weight(1.0)
+                .spacing(2)
+                .child(
+                    Element::label(ui.finish_title)
+                        .font_size(14.0)
+                        .font_weight(650)
+                        .fg(Color::hex(TEXT))
+                        .width_match(),
+                )
+                .child(
+                    Element::label(ui.finish_desc)
+                        .font_size(12.0)
+                        .line_height(1.5)
+                        .fg(Color::hex(TEXT_SECONDARY))
+                        .width_match(),
+                ),
+        );
+
+    let action_col = Element::col()
+        .width_match()
+        .padding_edges(Insets::new(0, 0, 0, 12))
+        .child(path_group)
+        .child(button_row)
+        .child(status_row)
+        .child(error_bar)
+        .child(progress_section)
+        .child(finish_section)
+        .align(Align::Center);
+
+    let action_panel = Element::stack().weight(1.0).child(action_col);
+
+    let main = Element::row()
+        .width_match()
+        .weight(1.0)
+        .cross(Align::Stretch)
+        .padding_edges(Insets::new(28, 24, 28, 0))
+        .child(brand)
+        .child(
+            Element::leaf()
+                .width(1)
+                .margin_xy(28, 0)
+                .bg(Color::rgba(0, 0, 0, 15)),
+        )
+        .child(action_panel);
+
+    let show_license = ui.show_license;
+    let bottom_bar = Element::row()
+        .width_match()
+        .height(38)
+        .cross(Align::Center)
+        .border_edges(Edges::TOP)
+        .border_role(Role::Divider, 1)
+        .child(Element::flex_spacer())
+        .child(
+            Element::row()
+                .cross(Align::Center)
+                .spacing(16)
+                .child(
+                    Element::link(i18n.license_title())
+                        .underline(false)
+                        .font_size(11.0)
+                        .on_click(move |_| show_license.set(true)),
+                )
+                .child(
+                    Element::link("GitHub")
+                        .url(GITHUB_URL)
+                        .underline(false)
+                        .font_size(11.0)
+                        .tooltip(GITHUB_URL),
+                ),
+        )
+        .child(Element::flex_spacer());
+
+    let root_col = Element::col()
+        .fill()
+        .bg(Color::hex(BG))
+        .child(titlebar)
+        .child(Element::divider())
+        .child(main)
+        .child(bottom_bar);
+
+    let confirm_dialog = Element::dialog(
+        ui.confirm_close,
+        Element::col()
+            .width(380)
+            .bg(Color::WHITE)
+            .corner(12.0)
+            .padding(20)
+            .spacing(14)
+            .child(
+                Element::label(i18n.confirm_close_title())
+                    .font_size(16.0)
+                    .font_weight(600)
+                    .fg(Color::hex(TEXT))
+                    .width_match(),
+            )
+            .child(
+                Element::label(i18n.confirm_close_msg())
+                    .font_size(13.0)
+                    .line_height(1.5)
+                    .fg(Color::hex(TEXT_SECONDARY))
+                    .width_match(),
+            )
+            .child(
+                Element::row()
+                    .width_match()
+                    .spacing(8)
+                    .cross(Align::Center)
+                    .child(Element::flex_spacer())
+                    .child(
+                        Element::button(i18n.cancel())
+                            .font_size(13.0)
+                            .height(34)
+                            .outline_soft()
+                            .neutral()
+                            .on_click(move |_| ui.confirm_close.set(false)),
+                    )
+                    .child(
+                        Element::button(i18n.confirm_exit())
+                            .font_size(13.0)
+                            .height(34)
+                            .danger()
+                            .on_click(move |ctx| {
+                                ui.confirm_close.set(false);
+                                ctx.force_close();
+                            }),
+                    ),
+            ),
+    );
+
+    let license_dialog = Element::dialog(
+        ui.show_license,
+        Element::col()
+            .width(480)
+            .bg(Color::WHITE)
+            .corner(12.0)
+            .padding(20)
+            .spacing(14)
+            .child(
+                Element::label(i18n.license_title())
+                    .font_size(16.0)
+                    .font_weight(600)
+                    .fg(Color::hex(TEXT))
+                    .width_match(),
+            )
+            .child(
+                Element::scroll()
+                    .width_match()
+                    .height(220)
+                    .padding_edges(Insets::new(12, 10, 12, 10))
+                    .bg(Color::hex(0xF2F2F6))
+                    .corner(6.0)
+                    .child(
+                        Element::label(LICENSE_TEXT)
+                            .font_size(11.0)
+                            .line_height(1.6)
+                            .fg(Color::hex(TEXT_SECONDARY))
+                            .width_match(),
+                    ),
+            )
+            .child(
+                Element::row()
+                    .width_match()
+                    .cross(Align::Center)
+                    .child(Element::flex_spacer())
+                    .child(
+                        Element::button(i18n.close())
+                            .font_size(13.0)
+                            .height(34)
+                            .outline_soft()
+                            .neutral()
+                            .on_click(move |_| ui.show_license.set(false)),
+                    ),
+            ),
+    );
+
+    Element::stack()
+        .fill()
+        .bg(Color::hex(BG))
+        .child(root_col)
+        .child(license_dialog)
+        .child(confirm_dialog)
+}
+
+fn progress(tx: &Sender<InstEvent>, step: u32, total: u32, message: &str) {
+    let _ = tx.send(InstEvent::Progress {
+        step,
+        total,
+        message: message.to_string(),
+    });
 }
 
 fn run_install_with_progress(
     dir: Option<String>,
-    proxy: &EventLoopProxy<InstEvent>,
-    i18n: &I18n,
+    tx: &Sender<InstEvent>,
+    i18n: I18n,
 ) -> Result<String> {
     if !sfx::has_payload() {
         anyhow::bail!("{}", i18n.err_invalid_installer());
@@ -442,15 +800,7 @@ fn run_install_with_progress(
         <() as platform::Platform>::default_install_dir()
     };
 
-    fn progress(step: u32, total: u32, msg: &str, proxy: &EventLoopProxy<InstEvent>) {
-        let _ = proxy.send_event(InstEvent::Progress {
-            step,
-            total,
-            message: msg.to_string(),
-        });
-    }
-
-    progress(1, 4, i18n.step_check_process(), proxy);
+    progress(tx, 1, 4, i18n.step_check_process());
     // 先停看门狗，避免进程被自动重启
     <() as platform::Platform>::stop_scheduled_task(platform::TASK_NAME);
 
@@ -462,12 +812,12 @@ fn run_install_with_progress(
     #[cfg(target_os = "windows")]
     platform::windows::stop_plugin_processes();
 
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    thread::sleep(std::time::Duration::from_secs(2));
     for proc_name in platform::PROCESSES {
         let mut retries = 0;
         while <() as platform::Platform>::is_process_running(proc_name) && retries < 5 {
             <() as platform::Platform>::stop_process(proc_name)?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            thread::sleep(std::time::Duration::from_secs(1));
             retries += 1;
         }
         if <() as platform::Platform>::is_process_running(proc_name) {
@@ -478,12 +828,12 @@ fn run_install_with_progress(
         }
     }
 
-    progress(2, 4, i18n.step_extract(), proxy);
-    let _ = proxy.send_event(InstEvent::Extracting);
-    sfx::extract_to(&dest)?;
+    progress(tx, 2, 4, i18n.step_extract());
+    let _ = tx.send(InstEvent::Extracting);
+    sfx::extract_to(&dest, i18n.err_invalid_installer())?;
     let _ = cleanup_legacy_dlls(&dest);
 
-    progress(3, 4, i18n.step_shortcut(), proxy);
+    progress(tx, 3, 4, i18n.step_shortcut());
     let client_exe = dest.join("Taix.exe");
     let start_menu_dir = <() as platform::Platform>::start_menu_dir();
     let start_menu_sc = start_menu_dir.join("Taix.lnk");
@@ -491,7 +841,7 @@ fn run_install_with_progress(
         <() as platform::Platform>::create_shortcut(&client_exe, &start_menu_sc, "Taix")?;
     }
 
-    progress(4, 4, i18n.step_register_startup(), proxy);
+    progress(tx, 4, 4, i18n.step_register_startup());
     let shell_exe = dest.join("taix-shell.exe");
     if shell_exe.exists() {
         <() as platform::Platform>::register_startup(&shell_exe, platform::TASK_NAME)?;
@@ -507,8 +857,8 @@ fn run_install_with_progress(
 
 fn run_update_with_progress(
     dir: Option<String>,
-    proxy: &EventLoopProxy<InstEvent>,
-    i18n: &I18n,
+    tx: &Sender<InstEvent>,
+    i18n: I18n,
 ) -> Result<String> {
     if !sfx::has_payload() {
         anyhow::bail!("{}", i18n.err_invalid_installer());
@@ -524,15 +874,7 @@ fn run_update_with_progress(
         anyhow::bail!("{}", i18n.err_no_install());
     }
 
-    fn progress(step: u32, total: u32, msg: &str, proxy: &EventLoopProxy<InstEvent>) {
-        let _ = proxy.send_event(InstEvent::Progress {
-            step,
-            total,
-            message: msg.to_string(),
-        });
-    }
-
-    progress(1, 5, i18n.step_stop_process(), proxy);
+    progress(tx, 1, 5, i18n.step_stop_process());
     // 先停看门狗，避免进程被自动重启
     <() as platform::Platform>::stop_scheduled_task(platform::TASK_NAME);
 
@@ -543,12 +885,12 @@ fn run_update_with_progress(
     }
     #[cfg(target_os = "windows")]
     platform::windows::stop_plugin_processes();
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    thread::sleep(std::time::Duration::from_secs(2));
     for proc_name in platform::PROCESSES {
         let mut retries = 0;
         while <() as platform::Platform>::is_process_running(proc_name) && retries < 5 {
             <() as platform::Platform>::stop_process(proc_name)?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            thread::sleep(std::time::Duration::from_secs(1));
             retries += 1;
         }
         if <() as platform::Platform>::is_process_running(proc_name) {
@@ -559,7 +901,7 @@ fn run_update_with_progress(
         }
     }
 
-    progress(2, 5, i18n.step_backup(), proxy);
+    progress(tx, 2, 5, i18n.step_backup());
     let backup_dir = install_dir.with_extension("bak");
     if backup_dir.exists() {
         let _ = std::fs::remove_dir_all(&backup_dir);
@@ -579,12 +921,12 @@ fn run_update_with_progress(
         }
     }
 
-    progress(3, 5, i18n.step_extract_update(), proxy);
-    let _ = proxy.send_event(InstEvent::Extracting);
-    sfx::extract_to(&install_dir)?;
+    progress(tx, 3, 5, i18n.step_extract_update());
+    let _ = tx.send(InstEvent::Extracting);
+    sfx::extract_to(&install_dir, i18n.err_invalid_installer())?;
     let _ = cleanup_legacy_dlls(&install_dir);
 
-    progress(4, 5, i18n.step_verify(), proxy);
+    progress(tx, 4, 5, i18n.step_verify());
     let critical_files = [
         "Taix.exe",
         "taix-shell.exe",
@@ -593,18 +935,18 @@ fn run_update_with_progress(
     ];
     for file in &critical_files {
         if !install_dir.join(file).exists() {
-            let _ = proxy.send_event(InstEvent::StatusText(i18n.msg_restore_backup().to_string()));
+            let _ = tx.send(InstEvent::StatusText(i18n.msg_restore_backup().to_string()));
             restore_backup(&backup_dir, &install_dir)?;
             anyhow::bail!("{}", i18n.err_missing_file(file));
         }
     }
 
-    progress(5, 5, i18n.step_restart(), proxy);
+    progress(tx, 5, 5, i18n.step_restart());
     let shell_exe = install_dir.join("taix-shell.exe");
     <() as platform::Platform>::register_startup(&shell_exe, platform::TASK_NAME)?;
     let _ = <() as platform::Platform>::start_process(&shell_exe);
 
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    thread::sleep(std::time::Duration::from_secs(2));
     let _ = std::fs::remove_dir_all(&backup_dir);
     platform::save_install_location(&install_dir)?;
 
@@ -613,8 +955,8 @@ fn run_update_with_progress(
 
 fn run_uninstall_with_progress(
     dir: Option<String>,
-    proxy: &EventLoopProxy<InstEvent>,
-    i18n: &I18n,
+    tx: &Sender<InstEvent>,
+    i18n: I18n,
 ) -> Result<String> {
     let install_dir = if let Some(ref d) = dir {
         std::path::PathBuf::from(d)
@@ -626,33 +968,28 @@ fn run_uninstall_with_progress(
         anyhow::bail!("{}", i18n.err_install_dir_not_exist());
     }
 
-    fn progress(step: u32, total: u32, msg: &str, proxy: &EventLoopProxy<InstEvent>) {
-        let _ = proxy.send_event(InstEvent::Progress {
-            step,
-            total,
-            message: msg.to_string(),
-        });
-    }
-
-    progress(1, 4, i18n.step_stop_process(), proxy);
+    progress(tx, 1, 4, i18n.step_stop_process());
     for proc_name in platform::PROCESSES {
         let _ = <() as platform::Platform>::stop_process(proc_name);
     }
     #[cfg(target_os = "windows")]
     platform::windows::stop_plugin_processes();
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    thread::sleep(std::time::Duration::from_secs(1));
 
-    progress(2, 4, i18n.step_remove_shortcut(), proxy);
+    progress(tx, 2, 4, i18n.step_remove_shortcut());
     let start_menu_sc = <() as platform::Platform>::start_menu_dir().join("Taix.lnk");
     let desktop_sc = <() as platform::Platform>::desktop_dir().join("Taix.lnk");
     let _ = <() as platform::Platform>::remove_shortcut(&start_menu_sc);
     let _ = <() as platform::Platform>::remove_shortcut(&desktop_sc);
 
-    progress(3, 4, i18n.step_unregister(), proxy);
+    progress(tx, 3, 4, i18n.step_unregister());
     let _ = <() as platform::Platform>::unregister_startup(platform::TASK_NAME);
 
     #[cfg(target_os = "windows")]
     {
+        use crate::platform::CREATE_NO_WINDOW;
+        use std::os::windows::process::CommandExt;
+
         let reg_path = r"Software\Microsoft\Windows\CurrentVersion\Run";
         let old_keys = ["Taix", "TaixServer", "TaixMonitor", "TaixShell"];
         for key in &old_keys {
@@ -673,7 +1010,7 @@ fn run_uninstall_with_progress(
         platform::windows::remove_plugin_notification_identity();
     }
 
-    progress(4, 4, i18n.step_delete_files(), proxy);
+    progress(tx, 4, 4, i18n.step_delete_files());
     let exe_files = [
         "Taix.exe",
         "taix-shell.exe",
@@ -694,77 +1031,4 @@ fn run_uninstall_with_progress(
     platform::remove_install_location()?;
 
     Ok(i18n.complete_uninstall().to_string())
-}
-
-fn browse_folder(default: &str, hwnd: isize) -> Option<String> {
-    #[allow(non_snake_case)]
-    unsafe {
-        use windows::core::HSTRING;
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-        };
-        use windows::Win32::UI::Shell::{
-            IFileDialog, IShellItem, SHCreateItemFromParsingName, FOS_PATHMUSTEXIST,
-            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
-        };
-
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
-        let dialog: IFileDialog = CoCreateInstance(
-            &windows::Win32::UI::Shell::FileOpenDialog,
-            None,
-            CLSCTX_INPROC_SERVER,
-        )
-        .ok()?;
-
-        dialog
-            .SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)
-            .ok()?;
-
-        if !default.is_empty() {
-            if let Ok(item) =
-                SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(default), None)
-            {
-                let _ = dialog.SetFolder(&item);
-            }
-        }
-
-        dialog.SetTitle(&HSTRING::from("选择 Taix 安装目录")).ok()?;
-
-        let parent = HWND(hwnd as *mut std::ffi::c_void);
-        dialog.Show(Some(parent)).ok()?;
-
-        let item = dialog.GetResult().ok()?;
-        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        Some(path.to_string().ok()?)
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn apply_window_style(window: &tao::window::Window) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-
-    let hwnd = window.hwnd() as *mut std::ffi::c_void;
-    let hwnd = windows::Win32::Foundation::HWND(hwnd);
-
-    unsafe {
-        // DWMWA_USE_IMMERSIVE_DARK_MODE (20) = 0 → light theme
-        let light: i32 = 0;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(20),
-            &light as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
-
-        // DWMWA_WINDOW_CORNER_PREFERENCE (33) → DWMWCP_ROUND (2)
-        let corner_pref: i32 = 2;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(33),
-            &corner_pref as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
 }

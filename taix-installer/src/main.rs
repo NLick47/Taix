@@ -1,6 +1,8 @@
 #![cfg_attr(feature = "gui", windows_subsystem = "windows")]
 
+#[cfg(target_os = "windows")]
 mod gui;
+#[cfg(target_os = "windows")]
 mod i18n;
 mod install;
 mod platform;
@@ -14,20 +16,8 @@ use platform::read_install_location;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // 内部使用：GUI 启动时由安装器 spawn 的独立清理进程调用，等待退出后删除本次临时缓存。
-    #[cfg(target_os = "windows")]
-    if let Some(pos) = args.iter().position(|a| a == platform::CLEANUP_ARG) {
-        if let (Some(pid), Some(run_id)) = (
-            args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()),
-            args.get(pos + 2),
-        ) {
-            platform::run_webview_cache_cleanup(pid, run_id);
-        }
-        return;
-    }
-
     // 命令行参数解析
-    // 无参数            → 图形界面 (wry)
+    // 无参数            → 图形界面 (windui)
     // /cli 或 --cli     → CLI 交互模式
     let cli_mode = args.iter().any(|a| a == "/cli" || a == "--cli");
 
@@ -41,7 +31,7 @@ fn main() {
         return;
     }
 
-    // 无参数 → WebView 图形界面
+    #[cfg(target_os = "windows")]
     gui::run_gui();
 }
 

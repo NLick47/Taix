@@ -34,9 +34,12 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: stable
+          toolchain: nightly
           target: x86_64-pc-windows-msvc
           rustflags: ""
+
+      - name: Install Rust source (for build-std panic-immediate-abort)
+        run: rustup component add rust-src --toolchain nightly
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2

@@ -41,7 +41,8 @@ echo "[1/3] 复制文件..."
 cp -r "$SOURCE_DIR"/* "$TEMP_DIR/"
 
 echo "[2/3] 编译安装器并打包 payload..."
-cargo build --release --manifest-path "$INSTALLER_DIR/Cargo.toml"
+# panic-immediate-abort 需要 nightly + rust-src + build-std
+cargo +nightly -Z build-std=std,panic_abort build --release --manifest-path "$INSTALLER_DIR/Cargo.toml"
 
 # 检查编译结果
 if [ ! -f "$PACK_PAYLOAD_PATH" ]; then

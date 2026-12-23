@@ -46,7 +46,7 @@ pub fn run_install(
 
     cli::show_step(2, 4, "解压文件...");
     cli::show_extracting();
-    sfx::extract_to(&dest)?;
+    sfx::extract_to(&dest, "安装程序无效")?;
 
     if let Err(e) = cleanup_legacy_dlls(&dest) {
         println!("[警告] 清理旧版动态库失败: {e}");
