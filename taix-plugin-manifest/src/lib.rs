@@ -48,7 +48,7 @@ pub struct ConfigField {
     pub default: Option<serde_json::Value>,
 }
 
-/// shell 用它算 mtime、定位 entry
+/// shell 用它定位 entry；清单元数据统一进入扫描指纹，不再挂在清单对象上
 #[derive(Debug, Clone)]
 pub struct Installed {
     pub manifest: PluginManifest,
@@ -77,21 +77,42 @@ pub fn log_once(key: &str) -> bool {
     seen.insert(key.to_string())
 }
 
+fn sorted_entries(plugins_dir: &Path) -> Vec<std::fs::DirEntry> {
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    // 排序后再处理，重复 id 时 server/shell 选中的目录保持一致
+    entries.sort_by_key(|entry| entry.file_name());
+    entries
+}
+
 /// 单条失败只跳过并告警；平台不适用按跳过处理；同 id 保留先扫描到的
 pub fn scan(plugins_dir: &Path) -> Vec<Installed> {
+    scan_with_fingerprint(plugins_dir).1
+}
+
+/// 一次目录遍历同时产出指纹与合法清单。指纹覆盖所有子项及其 plugin.json 元数据
+/// （包括无效清单、平台不匹配或暂时缺清单的目录），避免补写/修复后漏检。
+pub fn scan_with_fingerprint(plugins_dir: &Path) -> (ScanFingerprint, Vec<Installed>) {
+    let dir_mtime = dir_mtime(plugins_dir);
     let mut out: Vec<Installed> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut children = Vec::new();
 
-    let mut dir_entries: Vec<_> = match std::fs::read_dir(plugins_dir) {
-        Ok(entries) => entries.flatten().collect(),
-        Err(_) => return out, // 目录不存在 = 空集
-    };
-    // 排序后再处理，重复 id 时 server/shell 选中的目录保持一致
-    dir_entries.sort_by_key(|entry| entry.file_name());
+    for entry in sorted_entries(plugins_dir) {
+        let child_path = entry.path();
+        let json_path = child_path.join("plugin.json");
+        let json_meta = std::fs::metadata(&json_path).ok().filter(|m| m.is_file());
+        let json_mtime = json_meta.as_ref().and_then(|m| m.modified().ok());
+        let json_len = json_meta.as_ref().map(|m| m.len());
+        children.push(ChildFingerprint {
+            path: child_path,
+            json_mtime,
+            json_len,
+        });
 
-    for entry in dir_entries {
-        let json_path = entry.path().join("plugin.json");
-        if !json_path.is_file() {
+        if json_meta.is_none() {
             continue;
         }
 
@@ -106,7 +127,7 @@ pub fn scan(plugins_dir: &Path) -> Vec<Installed> {
                             current_platform()
                         );
                     } else {
-                        tracing::debug!("plugin '{}' still not applicable, skipping", manifest.id);
+                        tracing::debug!(target: "taix_plugin_manifest", "plugin '{}' still not applicable, skipping", manifest.id);
                     }
                     continue;
                 }
@@ -118,7 +139,7 @@ pub fn scan(plugins_dir: &Path) -> Vec<Installed> {
                             json_path.display()
                         );
                     } else {
-                        tracing::debug!("duplicate plugin id '{}' still present", manifest.id);
+                        tracing::debug!(target: "taix_plugin_manifest", "duplicate plugin id '{}' still present", manifest.id);
                     }
                     continue;
                 }
@@ -132,13 +153,19 @@ pub fn scan(plugins_dir: &Path) -> Vec<Installed> {
                 if log_once(&format!("invalid|{}", json_path.display())) {
                     tracing::warn!("skipped invalid plugin manifest {}", json_path.display());
                 } else {
-                    tracing::debug!("invalid plugin manifest still present {}", json_path.display());
+                    tracing::debug!(target: "taix_plugin_manifest", "invalid plugin manifest still present {}", json_path.display());
                 }
             }
         }
     }
 
-    out
+    (
+        ScanFingerprint {
+            dir_mtime,
+            children,
+        },
+        out,
+    )
 }
 
 pub fn dir_mtime(plugins_dir: &Path) -> Option<std::time::SystemTime> {
@@ -148,15 +175,57 @@ pub fn dir_mtime(plugins_dir: &Path) -> Option<std::time::SystemTime> {
         .ok()
 }
 
+/// 单个子项指纹：目录/文件自身名字 + plugin.json mtime/size（缺失也记录为 None）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildFingerprint {
+    path: PathBuf,
+    json_mtime: Option<std::time::SystemTime>,
+    json_len: Option<u64>,
+}
+
+/// 清单扫描指纹：父目录 mtime + 所有子项的 plugin.json 元数据。
+/// 覆盖新增/删除子项、就地修改/补写/修复清单、以及平台过滤或非法清单的变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFingerprint {
+    dir_mtime: Option<std::time::SystemTime>,
+    children: Vec<ChildFingerprint>,
+}
+
+fn collect_fingerprint(plugins_dir: &Path) -> ScanFingerprint {
+    let dir_mtime = dir_mtime(plugins_dir);
+    let children = sorted_entries(plugins_dir)
+        .into_iter()
+        .map(|entry| {
+            let child_path = entry.path();
+            let json_path = child_path.join("plugin.json");
+            let json_meta = std::fs::metadata(&json_path).ok().filter(|m| m.is_file());
+            ChildFingerprint {
+                path: child_path,
+                json_mtime: json_meta.as_ref().and_then(|m| m.modified().ok()),
+                json_len: json_meta.as_ref().map(|m| m.len()),
+            }
+        })
+        .collect();
+    ScanFingerprint {
+        dir_mtime,
+        children,
+    }
+}
+
+pub fn fingerprint_unchanged(plugins_dir: &Path, last: &ScanFingerprint) -> bool {
+    collect_fingerprint(plugins_dir) == *last
+}
+
 pub fn scan_if_changed(
     plugins_dir: &Path,
-    last: Option<std::time::SystemTime>,
-) -> Option<(Option<std::time::SystemTime>, Vec<Installed>)> {
-    let mtime = dir_mtime(plugins_dir);
-    if mtime == last {
-        return None;
+    last: Option<&ScanFingerprint>,
+) -> Option<(ScanFingerprint, Vec<Installed>)> {
+    if let Some(last) = last {
+        if fingerprint_unchanged(plugins_dir, last) {
+            return None;
+        }
     }
-    Some((mtime, scan(plugins_dir)))
+    Some(scan_with_fingerprint(plugins_dir))
 }
 
 fn read_manifest(path: &Path) -> Option<PluginManifest> {
@@ -389,6 +458,71 @@ mod tests {
             Some("config.js"),
             "reminder 自带配置 UI"
         );
+    }
+
+    #[test]
+    fn fingerprint_detects_manifest_added_to_existing_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "taix-manifest-fp-add-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins = dir.join("plugins");
+        let plugin_dir = plugins.join("late");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        let (fp, installed) = scan_with_fingerprint(&plugins);
+        assert!(installed.is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{"id":"late","name":"Late","version":"1.0.0","entry":"taix-plugin-late"}"#,
+        )
+        .unwrap();
+
+        let changed = scan_if_changed(&plugins, Some(&fp));
+        assert!(changed.is_some(), "已有子目录补写 plugin.json 必须触发重扫");
+        let (_, installed) = changed.unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].manifest.id, "late");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_detects_invalid_manifest_fixed_in_place() {
+        let dir = std::env::temp_dir().join(format!(
+            "taix-manifest-fp-fix-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins = dir.join("plugins");
+        let plugin_dir = plugins.join("broken");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), "{ not json").unwrap();
+
+        let (fp, installed) = scan_with_fingerprint(&plugins);
+        assert!(installed.is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{"id":"broken","name":"Fixed","version":"1.0.0","entry":"taix-plugin-broken"}"#,
+        )
+        .unwrap();
+
+        let changed = scan_if_changed(&plugins, Some(&fp));
+        assert!(changed.is_some(), "修复无效 plugin.json 必须触发重扫");
+        let (_, installed) = changed.unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].manifest.id, "broken");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

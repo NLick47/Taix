@@ -1,95 +1,59 @@
 use axum::{
-    extract::Extension,
-    routing::{get},
+    extract::State,
+    routing::get,
     Json, Router,
 };
 use serde_json::Value;
-use sqlx::SqlitePool;
 use std::sync::Arc;
-use tokio::sync::watch;
 
 use crate::models::config::ConfigModel;
-use crate::response::ApiResponse;
-use crate::services::config::ConfigService;
+use crate::response::{ApiError, ApiResult, ApiResponse};
+use crate::AppState;
 
-pub fn router() -> Router<SqlitePool> {
-    Router::new()
-        .route("/api/config", get(get_config).post(save_config))
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new().route("/api/config", get(get_config).post(save_config))
 }
 
-async fn get_config(Extension(service): Extension<Arc<ConfigService>>) -> Json<ApiResponse<Value>> {
-    match service.get_or_load().await {
-        Ok(config) => match serde_json::to_value(config.as_ref()) {
-            Ok(mut value) => {
-                to_camel_case_keys(&mut value);
-                Json(ApiResponse::ok(value))
-            }
-            Err(e) => Json(ApiResponse {
-                code: 500,
-                message: format!("Failed to serialize config: {}", e),
-                data: None,
-            }),
-        },
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+async fn get_config(State(state): State<Arc<AppState>>) -> ApiResult<Value> {
+    let config = state.config_service.get_or_load().await?;
+    let mut value = serde_json::to_value(config.as_ref())
+        .map_err(|e| ApiError::internal(format!("Failed to serialize config: {}", e)))?;
+    to_camel_case_keys(&mut value);
+    Ok(Json(ApiResponse::ok(value)))
 }
 
 async fn save_config(
-    Extension(service): Extension<Arc<ConfigService>>,
-    Extension(web_enabled_tx): Extension<watch::Sender<bool>>,
+    State(state): State<Arc<AppState>>,
     Json(mut req): Json<Value>,
-) -> Json<ApiResponse<()>> {
+) -> ApiResult<()> {
     to_pascal_case_keys(&mut req);
-    let config: ConfigModel = match serde_json::from_value(req) {
-        Ok(c) => c,
-        Err(e) => {
-            return Json(ApiResponse {
-                code: 400,
-                message: format!("Invalid config format: {}", e),
-                data: None,
-            });
-        }
-    };
+    let config: ConfigModel = serde_json::from_value(req)
+        .map_err(|e| ApiError::business(format!("Invalid config format: {}", e)))?;
 
     // 读取旧配置，用于比较 is_web_enabled 是否变化
-    let old_enabled = match service.get_cached().await {
+    let old_enabled = match state.config_service.get_cached().await {
         Ok(old) => old.general.is_web_enabled,
-        Err(_) => {
-            // 缓存未预热时回退到加载
-            match service.get_or_load().await {
-                Ok(old) => old.general.is_web_enabled,
-                Err(e) => {
-                    tracing::warn!("Failed to load old config before save: {}", e);
-                    false
-                }
+        Err(_) => match state.config_service.get_or_load().await {
+            Ok(old) => old.general.is_web_enabled,
+            Err(e) => {
+                tracing::warn!("Failed to load old config before save: {}", e);
+                false
             }
-        }
+        },
     };
 
     let new_enabled = config.general.is_web_enabled;
+    state.config_service.save(&config).await?;
 
-    match service.save(&config).await {
-        Ok(_) => {
-            if old_enabled != new_enabled {
-                let _ = web_enabled_tx.send(new_enabled);
-                tracing::info!(
-                    "WebSocket enabled config changed: {} -> {}",
-                    old_enabled,
-                    new_enabled
-                );
-            }
-            Json(ApiResponse::ok_empty())
-        }
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
+    if old_enabled != new_enabled {
+        let _ = state.web_enabled_tx.send(new_enabled);
+        tracing::info!(
+            "WebSocket enabled config changed: {} -> {}",
+            old_enabled,
+            new_enabled
+        );
     }
+    Ok(Json(ApiResponse::ok_empty()))
 }
 
 fn to_camel_case_keys(value: &mut Value) {

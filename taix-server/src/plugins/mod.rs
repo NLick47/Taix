@@ -25,11 +25,11 @@ pub struct PluginQueue {
 pub struct PluginState {
     manifests: tokio::sync::RwLock<Vec<manifest::Installed>>,
     last_scan_ms: AtomicU64,
-    last_dir_mtime: std::sync::Mutex<Option<std::time::SystemTime>>,
+    last_scan: std::sync::Mutex<Option<Arc<manifest::ScanFingerprint>>>,
     pub registry: RwLock<PluginRegistry>,
     /// 写盘串行化，避免交错 rename
     pub registry_write: tokio::sync::Mutex<()>,
-    pub queues: Mutex<HashMap<String, PluginQueue>>,
+    queues: Mutex<HashMap<String, PluginQueue>>,
     notify: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// 用启动毫秒做种子；从 1 起数会与插件端残留 seq 撞车被去重
     pub seq: AtomicU64,
@@ -48,7 +48,9 @@ pub struct PluginState {
     /// 插件 UI 资源按 <plugins_dir>/<id>/ui/ 解析
     pub plugins_dir: PathBuf,
     pub continuous_path: PathBuf,
-    pub continuous_saved: std::sync::Mutex<Option<(i64, i64)>>,
+    pub continuous_saved: tokio::sync::Mutex<Option<(i64, i64)>>,
+    /// SSE 长连接在 server 退出时据此结束，避免 graceful shutdown 被无限流挂住
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -71,9 +73,9 @@ pub struct PluginStatus {
 impl PluginState {
     pub async fn init(plugins_dir: &Path, data_dir: &Path) -> Result<Self, AppError> {
         // mtime 先于扫描读取：两者之间落进来的安装会留下更新的 mtime，下一拍兜住
-        let dir_mtime = manifest::dir_mtime(plugins_dir);
-        let manifests = manifest::scan(plugins_dir);
+        let (last_scan, manifests) = manifest::scan_with_fingerprint(plugins_dir);
         let (tx, _) = broadcast::channel(constants::PLUGIN_EVENT_CHANNEL_CAPACITY);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
 
         // 心跳基准取启动时刻：monitor 从未上报（未安装 / 被杀且不再拉起）时，
         // 静默超过阈值同样进入空闲，而不是永远当作在用
@@ -91,6 +93,7 @@ impl PluginState {
         // 重启前最后活动仍在阈值内才接续连续段；隔太久说明人已经离开，重开一段
         let continuous_path = data_dir.join(current::CONTINUOUS_STATE_FILE);
         let restored = current::load_continuous(&continuous_path)
+            .await
             .filter(|(_, last)| start_secs - *last <= stale_secs);
         if let Some((since, last)) = restored {
             tracing::info!(
@@ -112,7 +115,7 @@ impl PluginState {
         let state = Self {
             manifests: tokio::sync::RwLock::new(manifests),
             last_scan_ms: AtomicU64::new(0),
-            last_dir_mtime: std::sync::Mutex::new(dir_mtime),
+            last_scan: std::sync::Mutex::new(Some(Arc::new(last_scan))),
             registry: RwLock::new(registry::load_or_default(data_dir).await?),
             registry_write: tokio::sync::Mutex::new(()),
             queues: Mutex::new(HashMap::new()),
@@ -133,9 +136,10 @@ impl PluginState {
             data_dir: data_dir.to_path_buf(),
             plugins_dir: plugins_dir.to_path_buf(),
             continuous_path,
-            continuous_saved: std::sync::Mutex::new(restored),
+            continuous_saved: tokio::sync::Mutex::new(restored),
+            shutdown_tx,
         };
-        current::persist(&state);
+        current::persist(&state).await;
         Ok(state)
     }
 
@@ -149,12 +153,30 @@ impl PluginState {
             .map(|m| m.manifest.clone())
     }
 
-    /// 限量重扫：目录 mtime 未变 = 缓存即现状，只做一次 stat 直接返回（零盘读）；
-    /// 变化时 1s 窗口内只放行一次。列表与未命中路径共用，谁先到谁触发
+    /// 指纹门控 + 限量重扫：文件系统检查放到阻塞线程，避免拖慢 Tokio worker；
+    /// 有变化时 1s 窗口内只放行一次。列表与未命中路径共用，谁先到谁触发
     pub async fn rescan_throttled(&self) {
-        let unchanged = {
-            let last = self.last_dir_mtime.lock().unwrap_or_else(|e| e.into_inner());
-            *last == manifest::dir_mtime(&self.plugins_dir)
+        let last = self
+            .last_scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let unchanged = match last {
+            Some(last) => {
+                let plugins_dir = self.plugins_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    manifest::fingerprint_unchanged(&plugins_dir, &last)
+                })
+                .await
+                {
+                    Ok(unchanged) => unchanged,
+                    Err(error) => {
+                        tracing::warn!(target: "taix_server::plugins", "plugin fingerprint task failed: {}", error);
+                        return;
+                    }
+                }
+            }
+            None => false,
         };
         if unchanged {
             return;
@@ -212,19 +234,51 @@ impl PluginState {
 
     pub async fn rescan(&self) {
         // mtime 先于扫描读取：扫描期间发生的安装会留下更新的 mtime，由下一拍兜住，不丢更新
-        let dir_mtime = manifest::dir_mtime(&self.plugins_dir);
-        let scanned = manifest::scan(&self.plugins_dir);
+        let plugins_dir = self.plugins_dir.clone();
+        let (fingerprint, scanned) = match tokio::task::spawn_blocking(move || {
+            manifest::scan_with_fingerprint(&plugins_dir)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(target: "taix_server::plugins", "plugin rescan task failed: {}", error);
+                return;
+            }
+        };
         let n = scanned.len();
         *self.manifests.write().await = scanned;
-        *self.last_dir_mtime.lock().unwrap_or_else(|e| e.into_inner()) = dir_mtime;
+        *self.last_scan.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(fingerprint));
         tracing::debug!(target: "taix_server::plugins", "rescanned {} manifest(s)", n);
+    }
+
+    /// 退出时通知 SSE 长连接结束；无订阅者时也必须保存 true，供关闭期间新建的订阅读到
+    pub fn request_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub(crate) fn lock_queues(&self) -> std::sync::MutexGuard<'_, HashMap<String, PluginQueue>> {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_notifiers(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Notify>>> {
+        self.notify.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn remove_runtime_state(&self, id: &str) {
+        self.lock_queues().remove(id);
+        self.lock_notifiers().remove(id);
     }
 
     /// seq 大于 after 的指令；多个订阅者用各自游标读同一份日志，互不偷抢
     pub fn commands_after(&self, id: &str, after: u64) -> Vec<PluginCommand> {
-        self.queues
-            .lock()
-            .unwrap()
+        self.lock_queues()
             .get(id)
             .map(|q| q.log.iter().filter(|c| c.seq > after).cloned().collect())
             .unwrap_or_default()
@@ -232,7 +286,7 @@ impl PluginState {
 
     /// poll 降级通道：取游标之后的指令并推进自己的游标；不影响 SSE 泵
     pub fn take_poll_commands(&self, id: &str) -> Vec<PluginCommand> {
-        let mut queues = self.queues.lock().unwrap();
+        let mut queues = self.lock_queues();
         let queue = queues.entry(id.to_string()).or_default();
         let taken: Vec<PluginCommand> = queue
             .log
@@ -247,18 +301,14 @@ impl PluginState {
     }
 
     pub fn log_len(&self, id: &str) -> usize {
-        self.queues
-            .lock()
-            .unwrap()
+        self.lock_queues()
             .get(id)
             .map(|q| q.log.len())
             .unwrap_or(0)
     }
 
     pub fn latest_seq(&self, id: &str) -> u64 {
-        self.queues
-            .lock()
-            .unwrap()
+        self.lock_queues()
             .get(id)
             .and_then(|q| q.log.back().map(|c| c.seq))
             .unwrap_or(0)
@@ -267,7 +317,7 @@ impl PluginState {
     /// 唤醒投递泵；Notify 只唤醒一个等待者，所以先广播再补许可
     pub fn notify_commands(&self, id: &str) {
         let notifier = {
-            let mut notifiers = self.notify.lock().unwrap();
+            let mut notifiers = self.lock_notifiers();
             notifiers
                 .entry(id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
@@ -278,16 +328,13 @@ impl PluginState {
     }
 
     pub fn command_notifier(&self, id: &str) -> Arc<tokio::sync::Notify> {
-        let mut notifiers = self.notify.lock().unwrap();
+        let mut notifiers = self.lock_notifiers();
         notifiers
             .entry(id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
             .clone()
     }
 
-    pub fn pending_len(&self, id: &str) -> usize {
-        self.log_len(id)
-    }
 }
 
 #[cfg(test)]
@@ -401,6 +448,50 @@ mod tests {
             state.manifest("late2").await.is_some(),
             "窗口内的变化过期后必须可见"
         );
+
+        // 就地修改 plugin.json（不改变父目录 mtime）也必须触发重扫
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"late","name":"LateEdited","version":"1.1.0","entry":"taix-plugin-late"}"#,
+        )
+        .unwrap();
+        state.rescan_throttled().await;
+        let edited = state.manifest("late").await.expect("late 应仍存在");
+        assert_eq!(edited.name, "LateEdited", "就地修改清单应生效");
+        assert_eq!(edited.version, "1.1.0");
+    }
+
+    #[tokio::test]
+    async fn rescan_detects_manifest_added_to_existing_empty_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "taix-plugin-late-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins = root.join("plugins");
+        let data = root.join("data");
+        let late = plugins.join("late");
+        std::fs::create_dir_all(&late).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = Arc::new(PluginState::init(&plugins, &data).await.unwrap());
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            late.join("plugin.json"),
+            r#"{"id":"late","name":"Late","version":"1.0.0","entry":"taix-plugin-late"}"#,
+        )
+        .unwrap();
+        state.rescan_throttled().await;
+        assert!(
+            state.manifest("late").await.is_some(),
+            "已有空目录补写 plugin.json 必须被重扫发现"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

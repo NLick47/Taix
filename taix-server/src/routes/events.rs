@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    extract::{Extension, Query},
+    extract::{Query, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -14,32 +14,32 @@ use axum::{
     Json, Router,
 };
 use serde_json::Value;
-use sqlx::SqlitePool;
-use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::constants;
 use crate::plugins::{manifest, PluginCommand, PluginState};
 use crate::response::ApiResponse;
+use crate::AppState;
 
 /// sub=webui 只收广播；sub=<id> 另收定向 config 与指令流
 /// 先订阅广播再取队列，极端并发可能多投一次，插件侧 seq 窗口兜底
-pub fn router() -> Router<SqlitePool> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new().route("/api/events", get(sse_handler))
 }
 
 async fn sse_handler(
-    Extension(state): Extension<Arc<PluginState>>,
+    State(app): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    let state = &app.plugin_state;
     let Some(sub) = params.get("sub").cloned().filter(|s| valid_sub(s)) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse {
-                code: 400,
-                message: "缺少或非法的 sub 参数（插件 id 或 webui）".to_string(),
-                data: None::<serde_json::Value>,
-            }),
+            Json(ApiResponse::<Value>::error(
+                400,
+                "缺少或非法的 sub 参数（插件 id 或 webui）",
+            )),
         )
             .into_response();
     };
@@ -47,22 +47,20 @@ async fn sse_handler(
     if sub != "webui" && state.manifest_or_rescan(&sub).await.is_none() {
         return (
             StatusCode::NOT_FOUND,
-            Json(ApiResponse {
-                code: 404,
-                message: format!("plugin '{}' not found", sub),
-                data: None::<serde_json::Value>,
-            }),
+            Json(ApiResponse::<Value>::error(
+                404,
+                format!("plugin '{}' not found", sub),
+            )),
         )
             .into_response();
     }
-    if sub != "webui" && !crate::plugins::service::is_enabled(&state, &sub).await {
+    if sub != "webui" && !crate::plugins::service::is_enabled(state, &sub).await {
         return (
             StatusCode::CONFLICT,
-            Json(ApiResponse {
-                code: 409,
-                message: format!("plugin '{}' is disabled", sub),
-                data: None::<serde_json::Value>,
-            }),
+            Json(ApiResponse::<Value>::error(
+                409,
+                format!("plugin '{}' is disabled", sub),
+            )),
         )
             .into_response();
     }
@@ -76,28 +74,70 @@ async fn sse_handler(
         KeepAlive::default().interval(Duration::from_secs(constants::PLUGIN_SSE_KEEPALIVE_SECS));
 
     let rx = state.tx.subscribe();
-    let stream_sub = sub.clone();
-    let broadcast = BroadcastStream::new(rx).filter_map(move |msg| match msg {
-        Ok(text) => {
-            event_for(&text, &stream_sub).map(|data| Ok::<_, Infallible>(Event::default().data(data)))
-        }
-        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
-            tracing::warn!(
-                target: "taix_server::plugins",
-                "sse subscriber '{}' lagged by {}, events dropped",
-                stream_sub,
-                n
-            );
-            None
-        }
-    });
+    let broadcast = broadcast_stream(app.plugin_state.clone(), rx, sub.clone());
 
     if sub == "webui" {
         return Sse::new(broadcast).keep_alive(keep_alive).into_response();
     }
 
-    let full = command_stream(state, sub, after).merge(broadcast);
+    let full = command_stream(app.plugin_state.clone(), sub, after).merge(broadcast);
     Sse::new(full).keep_alive(keep_alive).into_response()
+}
+
+/// 把广播事件泵到 SSE；订阅了 server 关闭信号，退出时主动结束流，避免 graceful shutdown 被长连接挂住
+fn broadcast_stream(
+    state: Arc<PluginState>,
+    mut rx: tokio::sync::broadcast::Receiver<String>,
+    sub: String,
+) -> impl tokio_stream::Stream<Item = Result<Event, Infallible>> {
+    let (tx, rx_out) = tokio::sync::mpsc::channel(constants::PLUGIN_COMMAND_QUEUE_MAX);
+    let mut shutdown = state.subscribe_shutdown();
+    if *shutdown.borrow() {
+        return ReceiverStream::new(rx_out);
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(text) => {
+                            let Some(data) = event_for(&text, &sub) else { continue };
+                            let event = Ok(Event::default().data(data));
+                            tokio::select! {
+                                biased;
+                                changed = shutdown.changed() => {
+                                    if changed.is_err() || *shutdown.borrow() {
+                                        break;
+                                    }
+                                }
+                                sent = tx.send(event) => {
+                                    if sent.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(
+                                target: "taix_server::plugins",
+                                "sse subscriber '{}' lagged by {}, events dropped",
+                                sub,
+                                n
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+    ReceiverStream::new(rx_out)
 }
 
 /// 指令出口：每个订阅者用自己的游标读日志，断线重连按游标补投
@@ -110,17 +150,40 @@ fn command_stream(
     // 单订阅者的缓冲上限；指令日志另有上限，泵阻塞不影响其它订阅者
     tokio::spawn(async move {
         let notifier = state.command_notifier(&id);
+        let mut shutdown = state.subscribe_shutdown();
+        if *shutdown.borrow() {
+            return;
+        }
         // 插件带持久游标重连时只补投之后的指令；0 = 首次连接，补投日志
         let mut cursor = after;
         loop {
             for command in state.commands_after(&id, cursor) {
                 cursor = cursor.max(command.seq);
-                if tx.send(Ok(command_event(&id, &command))).await.is_err() {
-                    return; // 订阅者断开，泵退出；指令仍在日志里，重连后补投
+                let event = Ok(command_event(&id, &command));
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                    sent = tx.send(event) => {
+                        if sent.is_err() {
+                            return; // 订阅者断开，泵退出；指令仍在日志里，重连后补投
+                        }
+                    }
                 }
             }
             // 死实例残留的泵可能抢走一次性唤醒，超时兜底重扫，指令最迟 10s 内投出
-            let _ = tokio::time::timeout(Duration::from_secs(10), notifier.notified()).await;
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::timeout(Duration::from_secs(10), notifier.notified()) => {}
+            }
         }
     });
     ReceiverStream::new(rx)
@@ -153,5 +216,45 @@ fn event_for(text: &str, sub: &str) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn broadcast_stream_ends_on_shutdown() {
+        let root = std::env::temp_dir().join(format!(
+            "taix-events-shutdown-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins = root.join("plugins");
+        let data = root.join("data");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = Arc::new(PluginState::init(&plugins, &data).await.unwrap());
+        let (tx, rx) = tokio::sync::broadcast::channel(4);
+        let mut stream = broadcast_stream(state.clone(), rx, "webui".to_string());
+
+        tx.send(r#"{"type":"current","app":null}"#.to_string())
+            .unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("等待事件超时");
+        assert!(item.is_some(), "正常广播事件应能读出");
+
+        state.request_shutdown();
+        let ended = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("关闭后 SSE 流必须及时结束");
+        assert!(ended.is_none(), "关闭信号应结束 SSE 广播流");
+        drop(tx);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

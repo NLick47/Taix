@@ -433,7 +433,10 @@ impl CategoryService {
                         Some(x) => x.color.clone(),
                         None => Some("#ccc".to_string()),
                     },
-                    icon_file: cat.and_then(|x| x.icon_file.clone()),
+                    icon_file: match cat {
+                        Some(x) => x.icon_file.clone(),
+                        None => Some(String::new()),
+                    },
                     values: c.values,
                 }
             })

@@ -8,14 +8,13 @@ use axum::{
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock, Semaphore};
+use tokio::sync::{broadcast, Semaphore};
 
 use crate::db_writer::WriteHandle;
 use crate::models::request::AddUrlBrowseTimeRequest;
 
 pub struct SentryState {
     pub writer: WriteHandle,
-    pub is_sleep: RwLock<bool>,
     pub tx: broadcast::Sender<String>,
     pub web_favicons_dir: PathBuf,
     pub semaphore: Arc<Semaphore>,

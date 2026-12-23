@@ -136,6 +136,9 @@ enum WriteCmd {
     Optimize {
         reply: oneshot::Sender<Result<(), AppError>>,
     },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -147,13 +150,59 @@ pub struct DbWriter;
 
 impl DbWriter {
     pub async fn start(pool: SqlitePool) -> Result<WriteHandle, AppError> {
-        let mut conn = pool.acquire().await?;
+        let conn = pool.acquire().await?;
         let (tx, mut rx) = mpsc::channel(constants::WRITE_QUEUE_CAPACITY);
         let handle = WriteHandle { tx: tx.clone() };
         let icon_handle = WriteHandle { tx };
+        let reconnect_pool = pool.clone();
+        let read_pool = pool.clone();
         tokio::spawn(async move {
+            const RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(250);
+            const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+            let mut conn = Some(conn);
+            let mut backoff = RETRY_MIN;
             while let Some(cmd) = rx.recv().await {
-                process(cmd, &mut conn, &icon_handle).await;
+                let cmd = match cmd {
+                    WriteCmd::Shutdown { reply } => {
+                        let _ = reply.send(());
+                        break;
+                    }
+                    other => other,
+                };
+                if conn.is_none() {
+                    match reconnect_pool.acquire().await {
+                        Ok(new_conn) => {
+                            conn = Some(new_conn);
+                            backoff = RETRY_MIN;
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                target: "taix_server::writer",
+                                "failed to reacquire database writer connection, will retry: {}",
+                                error
+                            );
+                            // 丢弃当前命令的 reply sender，让调用方立即得到错误；writer 继续存活
+                            drop(cmd);
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(RETRY_MAX);
+                            continue;
+                        }
+                    }
+                }
+                let healthy = match conn.as_mut() {
+                    Some(open) => process(cmd, &mut **open, &icon_handle, &read_pool).await,
+                    None => false,
+                };
+                if healthy {
+                    continue;
+                }
+                tracing::warn!(
+                    target: "taix_server::writer",
+                    "database connection unhealthy; closing and reacquiring on next write"
+                );
+                if let Some(old) = conn.take() {
+                    let _ = old.close().await;
+                }
             }
         });
         Ok(handle)
@@ -171,7 +220,7 @@ impl WriteHandle {
             .await
             .map_err(|_| AppError::Internal("database writer unavailable".to_string()))?;
         rx.await
-            .map_err(|_| AppError::Internal("database writer stopped".to_string()))?
+            .map_err(|_| AppError::Internal("database write failed: writer busy or unavailable".to_string()))?
     }
 
     pub async fn add_url_browse_time(
@@ -389,10 +438,22 @@ impl WriteHandle {
     pub async fn optimize(&self) -> Result<(), AppError> {
         self.call(|reply| WriteCmd::Optimize { reply }).await
     }
+
+    /// 停止 writer 任务并释放其独占连接；之后的写入会返回不可用错误。
+    pub async fn shutdown(&self) -> Result<(), AppError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::Shutdown { reply })
+            .await
+            .map_err(|_| AppError::Internal("database writer unavailable".to_string()))?;
+        rx.await
+            .map_err(|_| AppError::Internal("database writer stopped".to_string()))
+    }
 }
 
 fn spawn_icon_download(
     handle: WriteHandle,
+    read_pool: SqlitePool,
     icon_url: Option<String>,
     url: String,
     dir: PathBuf,
@@ -404,18 +465,27 @@ fn spawn_icon_download(
             if !icon_url.is_empty()
                 && (icon_url.starts_with("http://") || icon_url.starts_with("https://"))
             {
-                let _ = web_data::save_icon(&icon_url, &dir, site_id, url_id, &handle).await;
+                let _ = web_data::save_icon(&icon_url, &dir, site_id, url_id, &handle, &read_pool)
+                    .await;
                 return;
             }
         }
         if let Some((scheme, domain)) = extract_domain_scheme(&url) {
             let icon_url = format!("{}://{}/favicon.ico", scheme, domain);
-            let _ = web_data::save_icon(&icon_url, &dir, site_id, url_id, &handle).await;
+            let _ = web_data::save_icon(&icon_url, &dir, site_id, url_id, &handle, &read_pool)
+                .await;
         }
     });
 }
 
-async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandle) {
+async fn process(
+    cmd: WriteCmd,
+    conn: &mut SqliteConnection,
+    handle: &WriteHandle,
+    read_pool: &SqlitePool,
+) -> bool {
+    let mut healthy = true;
+
     if let WriteCmd::Optimize { reply } = cmd {
         let result = sqlx::query("PRAGMA optimize")
             .execute(&mut *conn)
@@ -424,14 +494,21 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
             .map_err(AppError::from);
         if let Err(error) = &result {
             tracing::error!(target: "taix_server::writer", "optimize failed: {}", error);
+            healthy = false;
         }
         let _ = reply.send(result);
-        return;
+        return healthy;
     }
 
     if let Err(error) = sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await {
         tracing::error!(target: "taix_server::writer", "begin failed: {}", error);
-        return;
+        // BEGIN 可能因残留事务或连接已损坏而失败；先尝试清理事务，再探测连接是否还能用。
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        let probe = sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&mut *conn)
+            .await
+            .is_ok();
+        return probe;
     }
 
     macro_rules! finish {
@@ -441,12 +518,16 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
                 Ok(value) => match sqlx::query("COMMIT").execute(&mut *conn).await {
                     Ok(_) => Ok(value),
                     Err(error) => {
-                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                            healthy = false;
+                        }
                         Err(AppError::from(error))
                     }
                 },
                 Err(error) => {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                        healthy = false;
+                    }
                     Err(error)
                 }
             };
@@ -467,12 +548,16 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
                         Ok(value)
                     }
                     Err(error) => {
-                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                            healthy = false;
+                        }
                         Err(AppError::from(error))
                     }
                 },
                 Err(error) => {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                        healthy = false;
+                    }
                     Err(error)
                 }
             };
@@ -484,7 +569,7 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
     }
 
     match cmd {
-        WriteCmd::Optimize { .. } => {}
+        WriteCmd::Optimize { .. } | WriteCmd::Shutdown { .. } => {}
         WriteCmd::Browse {
             req,
             favicons_dir,
@@ -493,12 +578,16 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
             let url = req.url.clone();
             let icon_url = req.icon_url.clone();
             let result = match WebDataService::add_url_browse_time(&mut *conn, req).await {
-                Ok((site_id, url_id)) => match sqlx::query("COMMIT").execute(&mut *conn).await {
+                Ok((site_id, url_id, created_site)) => match sqlx::query("COMMIT").execute(&mut *conn).await {
                     Ok(_) => {
+                        if created_site {
+                            web_data::invalidate_excluded_site_cache().await;
+                        }
                         if site_id != 0 && url_id != 0 {
                             if let Some(dir) = favicons_dir {
                                 spawn_icon_download(
                                     handle.clone(),
+                                    read_pool.clone(),
                                     icon_url,
                                     url,
                                     dir,
@@ -510,12 +599,16 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
                         Ok(())
                     }
                     Err(error) => {
-                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                            healthy = false;
+                        }
                         Err(AppError::from(error))
                     }
                 },
                 Err(error) => {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                        healthy = false;
+                    }
                     Err(error)
                 }
             };
@@ -627,7 +720,11 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
             );
         }
         WriteCmd::UpdateWebSite { id, website, reply } => {
-            finish!(WebDataService::update_web_site(&mut *conn, id, website).await, reply);
+            finish_after!(
+                WebDataService::update_web_site(&mut *conn, id, website).await,
+                reply,
+                web_data::invalidate_excluded_site_cache()
+            );
         }
         WriteCmd::UpdateWebSitesCategory { req, reply } => {
             finish!(WebDataService::update_web_sites_category(&mut *conn, req).await, reply);
@@ -668,6 +765,7 @@ async fn process(cmd: WriteCmd, conn: &mut SqliteConnection, handle: &WriteHandl
             finish!(plugin_service::trim_records(&mut *conn).await, reply);
         }
     }
+    healthy
 }
 
 #[cfg(test)]
@@ -675,6 +773,7 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use sqlx::SqlitePool;
+    use std::str::FromStr;
 
     async fn test_pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -753,5 +852,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored, 1);
+    }
+
+    #[tokio::test]
+    async fn begin_failure_returns_error_and_writer_recovers() {
+        let path = std::env::temp_dir().join(format!(
+            "taix-writer-busy-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&format!(
+            "sqlite:{}",
+            path.display()
+        ))
+        .unwrap()
+        .create_if_missing(true)
+        .busy_timeout(std::time::Duration::from_millis(80));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(3)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        crate::migrations::run(&pool, "UTC").await.unwrap();
+        let writer = DbWriter::start(pool.clone()).await.unwrap();
+
+        let mut blocker = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+
+        let error = writer
+            .create_category(crate::models::request::CreateCategoryRequest {
+                name: "busy".to_string(),
+                icon_file: None,
+                color: None,
+                is_directory_match: false,
+                directories: Some("[]".to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Internal(_)));
+
+        let _ = sqlx::query("ROLLBACK").execute(&mut *blocker).await;
+        drop(blocker);
+
+        let created = writer
+            .create_category(crate::models::request::CreateCategoryRequest {
+                name: "恢复后".to_string(),
+                icon_file: None,
+                color: None,
+                is_directory_match: false,
+                directories: Some("[]".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(created.id > 0);
+        let _ = std::fs::remove_file(&path);
     }
 }

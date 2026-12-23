@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::platform::{Platform, restore_backup, PROCESSES, TASK_NAME, save_install_location};
+use crate::platform::{Platform, restore_backup, TASK_NAME, save_install_location};
 use crate::sfx;
 use crate::ui::cli;
 use crate::install::cleanup_legacy_dlls;
@@ -25,33 +25,9 @@ pub fn run_update(install_dir: Option<PathBuf>, _silent: bool) -> Result<()> {
     println!("\n安装目录: {}", install_dir.display());
 
     cli::show_step(1, 5, "停止运行中的进程...");
-    // 先停看门狗，避免进程被自动重启
-    <() as Platform>::stop_scheduled_task(TASK_NAME);
-
-    for proc_name in PROCESSES {
-        if <() as Platform>::is_process_running(proc_name) {
-            <() as Platform>::stop_process(proc_name)?;
-        }
-    }
-    #[cfg(target_os = "windows")]
-    crate::platform::windows::stop_plugin_processes();
-
-    std::thread::sleep(Duration::from_secs(2));
-
-    // 再次检查
-    for proc_name in PROCESSES {
-        let mut retries = 0;
-        while <() as Platform>::is_process_running(proc_name) && retries < 5 {
-            <() as Platform>::stop_process(proc_name)?;
-            std::thread::sleep(Duration::from_secs(1));
-            retries += 1;
-        }
-        if <() as Platform>::is_process_running(proc_name) {
-            bail!("无法停止进程: {}\n请手动关闭后重试", proc_name);
-        }
-    }
-
-    <() as Platform>::stop_scheduled_task(TASK_NAME);
+    crate::platform::stop_running_processes().map_err(|proc_name| {
+        anyhow::anyhow!("无法停止进程: {}\n请手动关闭后重试", proc_name)
+    })?;
 
     cli::show_step(2, 5, "备份当前版本...");
     let backup_dir = install_dir.with_extension("bak");

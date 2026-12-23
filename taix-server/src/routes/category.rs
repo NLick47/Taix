@@ -1,134 +1,85 @@
 use axum::{
-    extract::{Extension, Path, State},
-    routing::{get},
+    extract::{Path, State},
+    routing::get,
     Json, Router,
 };
-use sqlx::SqlitePool;
+use std::sync::Arc;
 
-use crate::db_writer::WriteHandle;
 use crate::models::category::CategoryModel;
 use crate::models::request::{ApplyMatchRequest, CreateCategoryRequest, UpdateCategoryRequest};
-use crate::response::ApiResponse;
+use crate::response::{ApiResult, ApiResponse};
 use crate::services::category::CategoryService;
-use axum::routing::post;
+use crate::AppState;
 
-pub fn router() -> Router<SqlitePool> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/category", get(get_categories).post(create_category))
-        .route("/api/category/:id", get(get_category).put(update_category).delete(delete_category))
-        .route("/api/category/:id/restore", post(restore_system_category))
-        .route("/api/category/apply-directory-match", post(apply_directory_match))
+        .route(
+            "/api/category/:id",
+            get(get_category).put(update_category).delete(delete_category),
+        )
+        .route("/api/category/:id/restore", axum::routing::post(restore_system_category))
+        .route(
+            "/api/category/apply-directory-match",
+            axum::routing::post(apply_directory_match),
+        )
 }
 
-async fn get_categories(
-    State(pool): State<SqlitePool>,
-) -> Json<ApiResponse<Vec<CategoryModel>>> {
-    match CategoryService::get_categories(&pool).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+async fn get_categories(State(state): State<Arc<AppState>>) -> ApiResult<Vec<CategoryModel>> {
+    Ok(Json(ApiResponse::ok(
+        CategoryService::get_categories(&state.pool).await?,
+    )))
 }
 
 async fn get_category(
-    State(pool): State<SqlitePool>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-) -> Json<ApiResponse<Option<CategoryModel>>> {
-    match CategoryService::get_category(&pool, id).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<Option<CategoryModel>> {
+    Ok(Json(ApiResponse::ok(
+        CategoryService::get_category(&state.pool, id).await?,
+    )))
 }
 
 async fn create_category(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCategoryRequest>,
-) -> Json<ApiResponse<CategoryModel>> {
-    match writer.create_category(req).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<CategoryModel> {
+    Ok(Json(ApiResponse::ok(
+        state.writer.create_category(req).await?,
+    )))
 }
 
 async fn update_category(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(req): Json<UpdateCategoryRequest>,
-) -> Json<ApiResponse<()>> {
-    match writer.update_category(id, req).await {
-        Ok(_) => Json(ApiResponse::ok_empty()),
-        Err(crate::error::AppError::Business(msg)) => Json(ApiResponse {
-            code: 400,
-            message: msg,
-            data: None,
-        }),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<()> {
+    state.writer.update_category(id, req).await?;
+    Ok(Json(ApiResponse::ok_empty()))
 }
 
 async fn restore_system_category(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-) -> Json<ApiResponse<CategoryModel>> {
-    match writer.restore_system_category(id).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(crate::error::AppError::Business(msg)) => Json(ApiResponse {
-            code: 400,
-            message: msg,
-            data: None,
-        }),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<CategoryModel> {
+    Ok(Json(ApiResponse::ok(
+        state.writer.restore_system_category(id).await?,
+    )))
 }
 
 async fn delete_category(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-) -> Json<ApiResponse<()>> {
-    match writer.delete_category(id).await {
-        Ok(_) => Json(ApiResponse::ok_empty()),
-        Err(crate::error::AppError::Business(msg)) => Json(ApiResponse {
-            code: 400,
-            message: msg,
-            data: None,
-        }),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<()> {
+    state.writer.delete_category(id).await?;
+    Ok(Json(ApiResponse::ok_empty()))
 }
 
 async fn apply_directory_match(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyMatchRequest>,
-) -> Json<ApiResponse<usize>> {
-    match writer.apply_directory_match(req.patterns).await {
-        Ok(count) => Json(ApiResponse::ok(count)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<usize> {
+    Ok(Json(ApiResponse::ok(
+        state.writer.apply_directory_match(req.patterns).await?,
+    )))
 }

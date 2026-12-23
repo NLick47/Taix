@@ -159,14 +159,12 @@ public class TaixApiClient : ITaixApiClient
     {
         await PutAsync<UpdateAppRequest>($"api/appdata/{app.ID}", new UpdateAppRequest
         {
-            ID = app.ID,
             Name = app.Name,
             Alias = app.Alias,
             Description = app.Description,
             File = app.File,
             IconFile = app.IconFile,
-            CategoryID = app.CategoryID,
-            TotalTime = app.TotalTime
+            CategoryID = app.CategoryID
         });
     }
 
@@ -196,7 +194,6 @@ public class TaixApiClient : ITaixApiClient
     {
         await PutAsync<UpdateCategoryRequest>($"api/category/{category.ID}", new UpdateCategoryRequest
         {
-            ID = category.ID,
             Name = category.Name,
             IconFile = category.IconFile,
             Color = category.Color,

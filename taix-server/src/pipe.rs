@@ -208,7 +208,6 @@ where
         match serde_json::from_str::<PipeMsg>(trimmed) {
             Ok(msg) => match msg.t.as_str() {
                 "sleep" => {
-                    *state.is_sleep.write().await = true;
                     if let Err(e) = state.tx.send("sleep".to_string()) {
                         tracing::debug!("[Pipe] Broadcast sleep failed (no subscribers): {}", e);
                     }
@@ -216,7 +215,6 @@ where
                     tracing::info!("[Pipe] Broadcast sleep");
                 }
                 "wake" => {
-                    *state.is_sleep.write().await = false;
                     if let Err(e) = state.tx.send("wake".to_string()) {
                         tracing::debug!("[Pipe] Broadcast wake failed (no subscribers): {}", e);
                     }

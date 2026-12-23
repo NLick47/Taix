@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
-const CHECKPOINT_INTERVAL_MS: u64 = 60_000;
+const CHECKPOINT_INTERVAL_MS: u64 = 10_000;
 
 enum FlushKind {
     Periodic,

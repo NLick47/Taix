@@ -99,7 +99,6 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
     let (tx, _rx) = broadcast::channel(constants::BROADCAST_CHANNEL_CAPACITY);
     let sentry_state = Arc::new(SentryState {
         writer: writer.clone(),
-        is_sleep: tokio::sync::RwLock::new(false),
         tx,
         web_favicons_dir,
         semaphore: Arc::new(tokio::sync::Semaphore::new(constants::MAX_CONCURRENT_PIPE_CLIENTS)),
@@ -164,7 +163,51 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
         }
     });
 
-    http_server.await?;
+    let shutdown_plugins = plugin_state.clone();
+    let graceful = http_server.with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        // 通知 SSE 长连接主动结束，避免 graceful shutdown 等待无限流
+        shutdown_plugins.request_shutdown();
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(5), graceful).await {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!("HTTP graceful shutdown timed out; forcing stop"),
+    }
 
+    tracing::info!("HTTP server stopped; shutting down database writer");
+    match tokio::time::timeout(std::time::Duration::from_secs(5), writer.shutdown()).await {
+        Ok(result) => {
+            if let Err(error) = result {
+                tracing::warn!("database writer shutdown failed: {}", error);
+            }
+        }
+        Err(_) => tracing::warn!("database writer shutdown timed out"),
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), pool.close()).await;
+    tracing::info!("taix-server stopped");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                tracing::warn!("failed to install SIGTERM handler: {}", error);
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    tracing::info!("shutdown signal received");
 }

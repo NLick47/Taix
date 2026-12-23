@@ -153,6 +153,15 @@ foreach ($dirName in @("plugins", "webui")) {
         }
     }
 }
+$bundledMarker = Join-Path $InstallDir ".taix-installer-plugins"
+if (Test-Path $bundledMarker) {
+    try {
+        Remove-Item $bundledMarker -Force -ErrorAction Stop
+        Write-Host "[+] Removed file: $bundledMarker"
+    } catch {
+        Write-Host "[-] Could not remove: $bundledMarker ($_)" -ForegroundColor Yellow
+    }
+}
 
 # 插件系统：Toast 通知身份注册表项
 # install.ps1 只注册共享的 Taix.Plugin；插件运行时还会按自己的 id 建

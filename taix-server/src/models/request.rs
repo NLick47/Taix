@@ -40,7 +40,6 @@ pub struct CreateAppRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAppRequest {
-    pub id: i64,
     pub name: String,
     pub alias: Option<String>,
     pub description: Option<String>,
@@ -48,7 +47,6 @@ pub struct UpdateAppRequest {
     pub icon_file: Option<String>,
     #[serde(alias = "categoryID")]
     pub category_id: i64,
-    pub total_time: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,7 +63,6 @@ pub struct CreateCategoryRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCategoryRequest {
-    pub id: i64,
     pub name: String,
     pub icon_file: Option<String>,
     pub color: Option<String>,

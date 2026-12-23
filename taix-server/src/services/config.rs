@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs;
@@ -16,8 +17,17 @@ pub struct ConfigService {
     path: std::path::PathBuf,
     cache: RwLock<Option<Arc<ConfigModel>>>,
     filters: RwLock<CompiledFilters>,
-    excluded_apps_cache: RwLock<Option<(HashSet<i64>, Instant)>>,
+    excluded_apps_cache: RwLock<Option<(Arc<ExcludedApps>, Instant)>>,
+    save_lock: tokio::sync::Mutex<()>,
 }
+
+/// 排除应用集合同时供 SQL NOT IN 绑定（排序 Vec）与内存 contains（HashSet）复用
+struct ExcludedApps {
+    sorted: Vec<i64>,
+    set: Arc<HashSet<i64>>,
+}
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct CompiledFilters {
     app_ignore: Option<RegexSet>,
@@ -39,7 +49,17 @@ impl ConfigService {
                 url_literals: HashSet::new(),
             }),
             excluded_apps_cache: RwLock::new(None),
+            save_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn temp_path(&self) -> std::path::PathBuf {
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            seq
+        ))
     }
 
     pub async fn load(&self) -> Result<Arc<ConfigModel>, AppError> {
@@ -51,16 +71,16 @@ impl ConfigService {
             }
         }
 
-        let mut cache = self.cache.write().await;
-        if let Some(config) = cache.as_ref() {
+        let _save_guard = self.save_lock.lock().await;
+        let cached = self.cache.read().await.clone();
+        if let Some(config) = cached {
             debug!("load config from cache (double-checked)");
-            return Ok(Arc::clone(config));
+            return Ok(config);
         }
 
         let config = self.load_from_disk().await?;
         let arc_config = Arc::new(config);
-        *cache = Some(Arc::clone(&arc_config));
-        drop(cache);
+        *self.cache.write().await = Some(Arc::clone(&arc_config));
 
         self.recompile_filters(&arc_config).await;
         debug!("config loaded into cache");
@@ -69,6 +89,7 @@ impl ConfigService {
 
     pub async fn save(&self, config: &ConfigModel) -> Result<(), AppError> {
         config.validate().map_err(AppError::Business)?;
+        let _save_guard = self.save_lock.lock().await;
         self.persist(config).await?;
 
         let mut cache = self.cache.write().await;
@@ -79,6 +100,8 @@ impl ConfigService {
 
         let mut excluded_cache = self.excluded_apps_cache.write().await;
         *excluded_cache = None;
+        drop(excluded_cache);
+        crate::services::web_data::invalidate_excluded_site_cache().await;
 
         info!("config saved and cache updated");
         Ok(())
@@ -99,10 +122,11 @@ impl ConfigService {
         self.load().await
     }
 
-    pub async fn get_excluded_app_ids(&self, apps: &[(i64, &str, Option<&str>)]) -> Vec<i64> {
-        let Ok(config) = self.get_or_load().await else {
-            return Vec::new();
-        };
+    pub async fn get_excluded_app_ids(
+        &self,
+        apps: &[(i64, &str, Option<&str>)],
+    ) -> Result<Vec<i64>, AppError> {
+        let config = self.get_or_load().await?;
         let filters = self.filters.read().await;
         let behavior = &config.behavior;
         let mut excluded = Vec::new();
@@ -122,35 +146,33 @@ impl ConfigService {
                 }
             }
         }
-        excluded
+        Ok(excluded)
     }
 
-    /// 从数据库查询 AppModels 并计算应排除的应用 ID 集合（带 5 秒缓存）
-    pub async fn get_excluded_app_id_set(&self, pool: &SqlitePool) -> HashSet<i64> {
+    async fn excluded_apps(&self, pool: &SqlitePool) -> Result<Arc<ExcludedApps>, AppError> {
         const MAX_EXCLUDED_IDS: usize = 900;
+        const TTL: Duration = Duration::from_secs(5);
 
         {
             let cache = self.excluded_apps_cache.read().await;
-            if let Some((set, timestamp)) = cache.as_ref() {
-                if timestamp.elapsed() < Duration::from_secs(5) {
-                    return set.clone();
+            if let Some((cached, timestamp)) = cache.as_ref() {
+                if timestamp.elapsed() < TTL {
+                    return Ok(cached.clone());
                 }
             }
         }
 
-        let apps: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT ID, Name, File FROM AppModels"
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        let apps: Vec<(i64, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT ID, Name, File FROM AppModels")
+                .fetch_all(pool)
+                .await?;
 
         let app_refs: Vec<(i64, &str, Option<&str>)> = apps
             .iter()
             .map(|(id, name, file)| (*id, name.as_deref().unwrap_or(""), file.as_deref()))
             .collect();
 
-        let mut excluded_ids = self.get_excluded_app_ids(&app_refs).await;
+        let mut excluded_ids = self.get_excluded_app_ids(&app_refs).await?;
         if excluded_ids.len() > MAX_EXCLUDED_IDS {
             warn!(
                 "排除应用 ID 数量 {} 超过 SQLite 参数上限保护值 {}，已截断；超出的应用将不会被过滤",
@@ -159,19 +181,33 @@ impl ConfigService {
             );
             excluded_ids.truncate(MAX_EXCLUDED_IDS);
         }
-        let set: HashSet<i64> = excluded_ids.into_iter().collect();
+        excluded_ids.sort_unstable();
+        let cached = Arc::new(ExcludedApps {
+            sorted: excluded_ids.clone(),
+            set: Arc::new(excluded_ids.into_iter().collect()),
+        });
 
         let mut cache = self.excluded_apps_cache.write().await;
-        *cache = Some((set.clone(), Instant::now()));
+        *cache = Some((cached.clone(), Instant::now()));
+        Ok(cached)
+    }
 
-        set
+    /// 查询应排除的应用 ID 列表（排序后，供 SQL NOT IN 绑定）
+    pub async fn excluded_app_ids(&self, pool: &SqlitePool) -> Result<Vec<i64>, AppError> {
+        Ok(self.excluded_apps(pool).await?.sorted.clone())
+    }
+
+    /// 内存过滤用排除集合（带 5 秒缓存；查询/配置失败不缓存并向上返回）
+    pub async fn get_excluded_app_id_set(
+        &self,
+        pool: &SqlitePool,
+    ) -> Result<Arc<HashSet<i64>>, AppError> {
+        Ok(self.excluded_apps(pool).await?.set.clone())
     }
 
     /// 批量匹配应排除的域名
-    pub async fn get_excluded_domains(&self, domains: &[&str]) -> Vec<String> {
-        if self.get_or_load().await.is_err() {
-            return Vec::new();
-        }
+    pub async fn get_excluded_domains(&self, domains: &[&str]) -> Result<Vec<String>, AppError> {
+        self.get_or_load().await?;
 
         let filters = self.filters.read().await;
 
@@ -216,7 +252,7 @@ impl ConfigService {
                 excluded.push(domain.to_string());
             }
         }
-        excluded
+        Ok(excluded)
     }
 
     async fn recompile_filters(&self, config: &ConfigModel) {
@@ -296,17 +332,22 @@ impl ConfigService {
             AppError::Internal(format!("Failed to serialize config: {}", e))
         })?;
 
-        let temp_path = self
-            .path
-            .with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&temp_path, content).await.map_err(|e| {
-            AppError::Internal(format!("Failed to write temp config file: {}", e))
-        })?;
+        let temp_path = self.temp_path();
+        if let Err(e) = fs::write(&temp_path, content).await {
+            let _ = fs::remove_file(&temp_path).await;
+            return Err(AppError::Internal(format!(
+                "Failed to write temp config file: {}",
+                e
+            )));
+        }
 
-        fs::rename(&temp_path, &self.path).await.map_err(|e| {
-            let _ = std::fs::remove_file(&temp_path);
-            AppError::Internal(format!("Failed to rename config file: {}", e))
-        })?;
+        if let Err(e) = fs::rename(&temp_path, &self.path).await {
+            let _ = fs::remove_file(&temp_path).await;
+            return Err(AppError::Internal(format!(
+                "Failed to rename config file: {}",
+                e
+            )));
+        }
 
         Ok(())
     }
@@ -397,4 +438,57 @@ fn match_any(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "taix-config-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn excluded_domains_propagates_config_error() {
+        let dir = temp_dir("bad-config");
+        std::fs::write(dir.join("AppConfig.json"), "{ not valid json").unwrap();
+        let service = ConfigService::new(&dir);
+        assert!(
+            service.get_excluded_domains(&["example.com"]).await.is_err(),
+            "配置错误不得退化为空排除列表"
+        );
+        assert!(
+            service.get_excluded_app_ids(&[(1, "app", None)]).await.is_err(),
+            "配置错误不得静默返回空排除列表"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn excluded_apps_query_error_is_not_cached() {
+        let dir = temp_dir("query-error");
+        let service = ConfigService::new(&dir);
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        pool.close().await;
+
+        assert!(
+            service.excluded_app_ids(&pool).await.is_err(),
+            "数据库查询失败应向上返回错误"
+        );
+        assert!(
+            service.excluded_apps_cache.read().await.is_none(),
+            "失败结果不得写入缓存"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

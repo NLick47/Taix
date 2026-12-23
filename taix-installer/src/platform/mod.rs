@@ -114,6 +114,49 @@ pub fn restore_backup(
     Ok(())
 }
 
+/// 停止计划任务、主进程与插件进程，并确认它们全部退出后再允许覆盖文件
+pub fn stop_running_processes() -> Result<(), String> {
+    <() as Platform>::stop_scheduled_task(TASK_NAME);
+
+    for proc_name in PROCESSES {
+        if <() as Platform>::is_process_running(proc_name) {
+            <() as Platform>::stop_process(proc_name).map_err(|_| (*proc_name).to_string())?;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    crate::platform::windows::stop_plugin_processes();
+
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    for proc_name in PROCESSES {
+        let mut retries = 0;
+        while <() as Platform>::is_process_running(proc_name) && retries < 5 {
+            <() as Platform>::stop_process(proc_name).map_err(|_| (*proc_name).to_string())?;
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            retries += 1;
+        }
+        if <() as Platform>::is_process_running(proc_name) {
+            return Err((*proc_name).to_string());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut retries = 0;
+        while crate::platform::windows::is_plugin_process_running() && retries < 5 {
+            crate::platform::windows::stop_plugin_processes();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            retries += 1;
+        }
+        if crate::platform::windows::is_plugin_process_running() {
+            return Err("taix-plugin-*".to_string());
+        }
+    }
+
+    <() as Platform>::stop_scheduled_task(TASK_NAME);
+    Ok(())
+}
+
 /// 检测安装目录（优先使用记录文件，其次使用其他方式）
 pub fn detect_install_dir() -> PathBuf {
     // 优先从安装路径记录文件读取

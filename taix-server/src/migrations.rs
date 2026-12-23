@@ -878,3 +878,33 @@ async fn migrate_legacy_web_favicons_dir() -> anyhow::Result<()> {
     info!("migrated {copied} web favicons to Application Support");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migration_steps_match_executed_steps() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        run(&pool, "UTC").await.unwrap();
+
+        let executed: Vec<(String,)> = sqlx::query_as("SELECT step FROM _migrations")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let mut executed: Vec<String> = executed.into_iter().map(|(step,)| step).collect();
+        executed.sort_unstable();
+
+        let mut expected: Vec<String> =
+            MIGRATION_STEPS.iter().map(|step| (*step).to_string()).collect();
+        expected.sort_unstable();
+        assert_eq!(
+            executed, expected,
+            "MIGRATION_STEPS 必须与 run() 实际执行并登记的步骤集合完全一致"
+        );
+        assert!(
+            !has_pending_migrations(&pool).await.unwrap(),
+            "全部迁移完成后不应再有待执行步骤"
+        );
+    }
+}

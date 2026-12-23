@@ -28,14 +28,36 @@ impl NamedPipeTransport {
         Ok(())
     }
 
-    pub fn send_all(&mut self, data: &[u8]) -> io::Result<()> {
+    /// 写入全部字节；失败时返回错误和已成功写入的字节数，供上层只重发未完整送达的消息。
+    pub fn send_all_tracked(&mut self, data: &[u8]) -> Result<(), (io::Error, usize)> {
         use std::io::Write;
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Not connected"))?;
-        writer.write_all(data)?;
-        writer.flush()
+        let writer = match self.writer.as_mut() {
+            Some(w) => w,
+            None => {
+                return Err((
+                    io::Error::new(io::ErrorKind::NotConnected, "Not connected"),
+                    0,
+                ))
+            }
+        };
+        let mut offset = 0usize;
+        while offset < data.len() {
+            match writer.write(&data[offset..]) {
+                Ok(0) => {
+                    return Err((
+                        io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"),
+                        offset,
+                    ))
+                }
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err((e, offset)),
+            }
+        }
+        match writer.flush() {
+            Ok(()) => Ok(()),
+            Err(e) => Err((e, offset)),
+        }
     }
 
     pub fn disconnect(&mut self) {
