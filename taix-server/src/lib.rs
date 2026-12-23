@@ -25,7 +25,18 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use db_writer::WriteHandle;
+use plugins::PluginState;
 use services::config::ConfigService;
+
+/// 路由层共享依赖，统一从 axum State 注入，避免多个 Extension 与 State(pool) 混用。
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: SqlitePool,
+    pub writer: WriteHandle,
+    pub config_service: Arc<ConfigService>,
+    pub web_enabled_tx: tokio::sync::watch::Sender<bool>,
+    pub plugin_state: Arc<PluginState>,
+}
 
 pub fn parse_data_dir(args: &[String]) -> PathBuf {
     for i in 0..args.len() {
@@ -79,6 +90,14 @@ pub fn create_app(
         .map(PathBuf::from)
         .unwrap_or_else(|_| exe_dir.join("webui"));
 
+    let state = Arc::new(AppState {
+        pool,
+        writer,
+        config_service: config_service.clone(),
+        web_enabled_tx: web_enabled_tx.clone(),
+        plugin_state: plugin_state.clone(),
+    });
+
     Router::new()
         .merge(routes::app_data::router())
         .merge(routes::bundles::router())
@@ -98,9 +117,5 @@ pub fn create_app(
             allowed_origins,
             origin_check::check,
         ))
-        .layer(axum::extract::Extension(config_service))
-        .layer(axum::extract::Extension(web_enabled_tx))
-        .layer(axum::extract::Extension(plugin_state))
-        .layer(axum::extract::Extension(writer))
-        .with_state(pool)
+        .with_state(state)
 }

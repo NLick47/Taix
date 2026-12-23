@@ -11,7 +11,8 @@ use crate::models::category_summary::{
 };
 use crate::models::web::{WebSiteJoinCols, WebSiteModel, WEB_SITE_JOIN_COLS_SQL};
 use crate::services::config::ConfigService;
-use crate::utils::{excluded_clause, parse_timezone, tz_date_to_utc_range, tz_naive_to_utc};
+use crate::services::web_data::get_excluded_site_ids;
+use crate::utils::{excluded_clause, in_clause, parse_timezone, tz_date_to_utc_range, tz_naive_to_utc};
 use crate::bind_excluded;
 
 pub struct CategorySummaryService;
@@ -43,8 +44,7 @@ impl CategorySummaryService {
         let utc_start = tz_date_to_utc_range(start, &tz).0;
         let utc_end = tz_date_to_utc_range(end, &tz).1;
 
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
 
         // 一次 SQL 拉取后在内存聚合
         let sql = format!(
@@ -71,48 +71,22 @@ impl CategorySummaryService {
         // 环比总时长，纯 SUM 标量查询
         let previous_total_seconds = match (prev_start, prev_end) {
             (Some(ps), Some(pe)) if ps <= pe => {
-                sum_app_range_total(pool, category_id, ps, pe, &tz, &excluded_vec).await
+                sum_app_range_total(pool, category_id, ps, pe, &tz, &excluded_vec).await?
             }
             _ => 0,
         };
 
-        // 按本地日期分桶
-        let mut daily: HashMap<NaiveDate, i64> = HashMap::new();
-        // 按本地时区小时分桶
-        let mut hourly: [i64; 24] = [0; 24];
-        let mut total_seconds: i64 = 0;
-
-        for (utc_dt, secs) in &rows {
-            let local = utc_dt.with_timezone(&tz);
-            let local_date = local.date_naive();
-            if local_date < start || local_date > end {
-                continue;
-            }
-            *daily.entry(local_date).or_insert(0) += secs;
-            let h = local.time().hour() as usize;
-            hourly[h] += secs;
-            total_seconds += secs;
-        }
-
-        let active_days = daily.values().filter(|&&v| v > 0).count() as i64;
-        let average_daily_seconds = if active_days > 0 {
-            total_seconds / active_days
-        } else {
-            0
-        };
-
-        let daily_trend = build_daily_trend(start, end, &daily);
-        let hourly_distribution = hourly.to_vec();
+        let stats = aggregate_summary(&rows, &tz, start, end);
 
         Ok(CategorySummaryModel {
             category_id,
             category_name,
-            total_seconds,
+            total_seconds: stats.total_seconds,
             previous_total_seconds,
-            active_days,
-            average_daily_seconds,
-            daily_trend,
-            hourly_distribution,
+            active_days: stats.active_days,
+            average_daily_seconds: stats.average_daily_seconds,
+            daily_trend: stats.daily_trend,
+            hourly_distribution: stats.hourly_distribution,
             members: None,
         })
     }
@@ -126,7 +100,7 @@ impl CategorySummaryService {
         prev_start: Option<NaiveDate>,
         prev_end: Option<NaiveDate>,
         tz_id: &str,
-        _config_service: &ConfigService,
+        config_service: &ConfigService,
     ) -> Result<CategorySummaryModel, AppError> {
         debug!(
             "get_web_category_summary: cat={} start={} end={}",
@@ -141,69 +115,49 @@ impl CategorySummaryService {
         let category_name = category_name.unwrap_or_else(|| String::from("?"));
 
         let tz = parse_timezone(tz_id);
-        let start_dt = chrono::NaiveDateTime::new(start, chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-        let end_dt = chrono::NaiveDateTime::new(end + chrono::Duration::days(1), chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-        let utc_start = tz_naive_to_utc(start_dt, &tz);
-        let utc_end = tz_naive_to_utc(end_dt, &tz);
+        let utc_start = tz_date_to_utc_range(start, &tz).0;
+        let utc_end = tz_date_to_utc_range(end, &tz).1;
 
-        let rows: Vec<(DateTime<Utc>, i64)> = sqlx::query_as(
+        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
+        let sql = format!(
             r#"
             SELECT l.LogTime, l.Duration
             FROM WebBrowseLogModels l
             JOIN WebSiteModels s ON l.SiteId = s.ID
             WHERE s.CategoryID = ?
-              AND l.LogTime >= ? AND l.LogTime < ?
+              AND l.LogTime >= ? AND l.LogTime < ?{}
             "#,
+            excluded_clause("l.SiteId", &excluded_site_ids)
+        );
+        let rows: Vec<(DateTime<Utc>, i64)> = bind_excluded!(
+            sqlx::query_as::<_, (DateTime<Utc>, i64)>(&sql)
+                .bind(category_id)
+                .bind(utc_start)
+                .bind(utc_end),
+            &excluded_site_ids
         )
-        .bind(category_id)
-        .bind(utc_start)
-        .bind(utc_end)
         .fetch_all(pool)
         .await?;
 
         // 环比总时长，纯 SUM 标量查询
         let previous_total_seconds = match (prev_start, prev_end) {
             (Some(ps), Some(pe)) if ps <= pe => {
-                sum_web_range_total(pool, category_id, ps, pe, &tz).await
+                sum_web_range_total(pool, category_id, ps, pe, &tz, &excluded_site_ids).await?
             }
             _ => 0,
         };
 
-        let mut daily: HashMap<NaiveDate, i64> = HashMap::new();
-        let mut hourly: [i64; 24] = [0; 24];
-        let mut total_seconds: i64 = 0;
-
-        for (utc_dt, secs) in &rows {
-            let local = utc_dt.with_timezone(&tz);
-            let local_date = local.date_naive();
-            if local_date < start || local_date > end {
-                continue;
-            }
-            *daily.entry(local_date).or_insert(0) += secs;
-            let h = local.time().hour() as usize;
-            hourly[h] += secs;
-            total_seconds += secs;
-        }
-
-        let active_days = daily.values().filter(|&&v| v > 0).count() as i64;
-        let average_daily_seconds = if active_days > 0 {
-            total_seconds / active_days
-        } else {
-            0
-        };
-
-        let daily_trend = build_daily_trend(start, end, &daily);
-        let hourly_distribution = hourly.to_vec();
+        let stats = aggregate_summary(&rows, &tz, start, end);
 
         Ok(CategorySummaryModel {
             category_id,
             category_name,
-            total_seconds,
+            total_seconds: stats.total_seconds,
             previous_total_seconds,
-            active_days,
-            average_daily_seconds,
-            daily_trend,
-            hourly_distribution,
+            active_days: stats.active_days,
+            average_daily_seconds: stats.average_daily_seconds,
+            daily_trend: stats.daily_trend,
+            hourly_distribution: stats.hourly_distribution,
             members: None,
         })
     }
@@ -222,8 +176,7 @@ impl CategorySummaryService {
         let utc_start = tz_naive_to_utc(start, &tz);
         let utc_end = tz_naive_to_utc(end, &tz);
 
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
 
         let sql = format!(
             r#"
@@ -265,24 +218,30 @@ impl CategorySummaryService {
         start: NaiveDateTime,
         end: NaiveDateTime,
         tz_id: &str,
+        config_service: &ConfigService,
         with_models: bool,
     ) -> Result<Vec<CategoryMemberModel>, AppError> {
         let tz = parse_timezone(tz_id);
         let utc_start = tz_naive_to_utc(start, &tz);
         let utc_end = tz_naive_to_utc(end, &tz);
-
-        let rows: Vec<(i64, i64)> = sqlx::query_as(
+        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
+        let sql = format!(
             r#"
             SELECT s.ID, l.Duration
             FROM WebBrowseLogModels l
             JOIN WebSiteModels s ON l.SiteId = s.ID
             WHERE s.CategoryID = ?
-              AND l.LogTime >= ? AND l.LogTime < ?
+              AND l.LogTime >= ? AND l.LogTime < ?{}
             "#,
+            excluded_clause("l.SiteId", &excluded_site_ids)
+        );
+        let rows: Vec<(i64, i64)> = bind_excluded!(
+            sqlx::query_as::<_, (i64, i64)>(&sql)
+                .bind(category_id)
+                .bind(utc_start)
+                .bind(utc_end),
+            &excluded_site_ids
         )
-        .bind(category_id)
-        .bind(utc_start)
-        .bind(utc_end)
         .fetch_all(pool)
         .await?;
 
@@ -359,6 +318,51 @@ async fn attach_site_models(
     Ok(())
 }
 
+struct SummaryStats {
+    total_seconds: i64,
+    active_days: i64,
+    average_daily_seconds: i64,
+    daily_trend: Vec<DailyPointModel>,
+    hourly_distribution: Vec<i64>,
+}
+
+fn aggregate_summary(
+    rows: &[(DateTime<Utc>, i64)],
+    tz: &Tz,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> SummaryStats {
+    let mut daily: HashMap<NaiveDate, i64> = HashMap::new();
+    let mut hourly: [i64; 24] = [0; 24];
+    let mut total_seconds: i64 = 0;
+
+    for (utc_dt, secs) in rows {
+        let local = utc_dt.with_timezone(tz);
+        let local_date = local.date_naive();
+        if local_date < start || local_date > end {
+            continue;
+        }
+        *daily.entry(local_date).or_insert(0) += secs;
+        hourly[local.time().hour() as usize] += secs;
+        total_seconds += secs;
+    }
+
+    let active_days = daily.values().filter(|&&v| v > 0).count() as i64;
+    let average_daily_seconds = if active_days > 0 {
+        total_seconds / active_days
+    } else {
+        0
+    };
+
+    SummaryStats {
+        total_seconds,
+        active_days,
+        average_daily_seconds,
+        daily_trend: build_daily_trend(start, end, &daily),
+        hourly_distribution: hourly.to_vec(),
+    }
+}
+
 fn build_daily_trend(
     start: NaiveDate,
     end: NaiveDate,
@@ -392,10 +396,9 @@ async fn build_top_items_for_apps(
     }
 
     let app_ids: Vec<i64> = by_app.keys().copied().collect();
-    let placeholders = app_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT ID, Name, Alias, IconFile FROM AppModels WHERE ID IN ({})",
-        placeholders
+        in_clause(&app_ids)
     );
     let mut q = sqlx::query_as::<_, (i64, Option<String>, Option<String>, Option<String>)>(&sql);
     for id in &app_ids {
@@ -428,10 +431,9 @@ async fn build_top_items_for_sites(
     }
 
     let site_ids: Vec<i64> = by_site.keys().copied().collect();
-    let placeholders = site_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT ID, Title, Domain, Alias, IconFile FROM WebSiteModels WHERE ID IN ({})",
-        placeholders
+        in_clause(&site_ids)
     );
     let mut q = sqlx::query_as::<_, (
         i64,
@@ -494,7 +496,7 @@ async fn sum_app_range_total(
     end: NaiveDate,
     tz: &Tz,
     excluded_vec: &[i64],
-) -> i64 {
+) -> Result<i64, AppError> {
     let utc_start = tz_date_to_utc_range(start, tz).0;
     let utc_end = tz_date_to_utc_range(end, tz).1;
 
@@ -509,7 +511,7 @@ async fn sum_app_range_total(
         "#,
         excluded_clause("h.AppModelID", excluded_vec)
     );
-    bind_excluded!(
+    let total = bind_excluded!(
         sqlx::query_scalar::<_, i64>(&sql)
             .bind(category_id)
             .bind(utc_start)
@@ -517,8 +519,8 @@ async fn sum_app_range_total(
         excluded_vec
     )
     .fetch_one(pool)
-    .await
-    .unwrap_or(0)
+    .await?;
+    Ok(total)
 }
 
 /// Web 分类区间总时长，纯 SUM 标量查询
@@ -528,28 +530,28 @@ async fn sum_web_range_total(
     start: NaiveDate,
     end: NaiveDate,
     tz: &Tz,
-) -> i64 {
-    let start_dt =
-        chrono::NaiveDateTime::new(start, chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-    let end_dt =
-        chrono::NaiveDateTime::new(end + chrono::Duration::days(1), chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-    let utc_start = tz_naive_to_utc(start_dt, tz);
-    let utc_end = tz_naive_to_utc(end_dt, tz);
-
-    let total: i64 = sqlx::query_scalar(
+    excluded_site_ids: &[i64],
+) -> Result<i64, AppError> {
+    let utc_start = tz_date_to_utc_range(start, tz).0;
+    let utc_end = tz_date_to_utc_range(end, tz).1;
+    let sql = format!(
         r#"
         SELECT COALESCE(SUM(l.Duration), 0)
         FROM WebBrowseLogModels l
         JOIN WebSiteModels s ON l.SiteId = s.ID
         WHERE s.CategoryID = ?
-          AND l.LogTime >= ? AND l.LogTime < ?
+          AND l.LogTime >= ? AND l.LogTime < ?{}
         "#,
+        excluded_clause("l.SiteId", excluded_site_ids)
+    );
+    let total: i64 = bind_excluded!(
+        sqlx::query_scalar::<_, i64>(&sql)
+            .bind(category_id)
+            .bind(utc_start)
+            .bind(utc_end),
+        excluded_site_ids
     )
-    .bind(category_id)
-    .bind(utc_start)
-    .bind(utc_end)
     .fetch_one(pool)
-    .await
-    .unwrap_or(0);
-    total
+    .await?;
+    Ok(total)
 }

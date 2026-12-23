@@ -1,34 +1,34 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Query, State},
+    extract::{Query, State},
     routing::{get, put},
     Json, Router,
 };
 use chrono::NaiveDateTime;
 use serde::Deserialize;
-use sqlx::SqlitePool;
 
-use crate::db_writer::WriteHandle;
-use crate::error::AppError;
 use crate::models::app::AppModel;
 use crate::models::bundle::{
     BatchCategoryRequest, CategoryWithCount, ChartBundle, DayDetailBundle, OverviewBundle,
     WebCategoryWithCount, WebChartBundle,
 };
-use crate::response::ApiResponse;
+use crate::response::{ApiResult, ApiResponse};
 use crate::services::category::CategoryService;
-use crate::services::config::ConfigService;
 use crate::services::data::DataService;
 use crate::services::web_data::WebDataService;
+use crate::AppState;
 
-pub fn router() -> Router<SqlitePool> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/data/overview", get(data_overview))
         .route("/api/data/chart-bundle", get(data_chart_bundle))
         .route("/api/data/day-detail", get(data_day_detail))
         .route("/api/webdata/chart-bundle", get(web_chart_bundle))
-        .route("/api/webdata/categories-with-counts", get(web_categories_with_counts))
+        .route(
+            "/api/webdata/categories-with-counts",
+            get(web_categories_with_counts),
+        )
         .route("/api/category/with-counts", get(categories_with_counts))
         .route("/api/appdata/batch-category", put(batch_category))
 }
@@ -76,34 +76,35 @@ struct DayDetailQuery {
 }
 
 async fn data_overview(
-    State(pool): State<SqlitePool>,
-    Extension(config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Query(q): Query<OverviewQuery>,
-) -> Json<ApiResponse<OverviewBundle>> {
+) -> ApiResult<OverviewBundle> {
     let tz_id = &q.timezone;
     let start_d = q.start.date();
     let end_d = q.end.date();
     let take = q.take.unwrap_or(0);
 
-    let apps = match DataService::get_date_range_log_list(&pool, start_d, end_d, take, 0, tz_id, &config_service).await {
-        Ok(data) => data,
-        Err(e) => return err_json(e),
-    };
-    let sites = match WebDataService::get_date_range_web_site_list(
-        &pool,
+    let apps = DataService::get_date_range_log_list(
+        &state.pool,
+        start_d,
+        end_d,
+        take,
+        0,
+        tz_id,
+        &state.config_service,
+    )
+    .await?;
+    let sites = WebDataService::get_date_range_web_site_list(
+        &state.pool,
         start_d.and_hms_opt(0, 0, 0).unwrap(),
         end_d.and_hms_opt(0, 0, 0).unwrap(),
         take,
         0,
         false,
         tz_id,
-        &config_service,
+        &state.config_service,
     )
-    .await
-    {
-        Ok(data) => data,
-        Err(e) => return err_json(e),
-    };
+    .await?;
 
     let mut bundle = OverviewBundle {
         apps,
@@ -113,54 +114,84 @@ async fn data_overview(
     };
 
     if q.with_columns && start_d == end_d {
-        if let Ok(cols) = DataService::get_category_hours_data(&pool, start_d, tz_id, &config_service).await {
-            bundle.app_category_hours = cols;
-        }
-        if let Ok(cols) =
-            WebDataService::get_browse_data_by_category_statistics(&pool, start_d, end_d, tz_id, &config_service).await
-        {
-            bundle.web_category_hours = cols;
-        }
+        bundle.app_category_hours = DataService::get_category_hours_data(
+            &state.pool,
+            start_d,
+            tz_id,
+            &state.config_service,
+        )
+        .await?;
+        bundle.web_category_hours = WebDataService::get_browse_data_by_category_statistics(
+            &state.pool,
+            start_d,
+            end_d,
+            tz_id,
+            &state.config_service,
+        )
+        .await?;
     }
 
-    Json(ApiResponse::ok(bundle))
+    Ok(Json(ApiResponse::ok(bundle)))
 }
 
 async fn data_chart_bundle(
-    State(pool): State<SqlitePool>,
-    Extension(config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Query(q): Query<ChartBundleQuery>,
-) -> Json<ApiResponse<ChartBundle>> {
+) -> ApiResult<ChartBundle> {
     let tz_id = &q.timezone;
     let start_d = q.start.date();
     let end_d = q.end.date();
 
     let columns = match q.bucket.as_deref() {
         Some("day") => {
-            DataService::get_category_range_data(&pool, start_d, end_d, tz_id, &config_service).await
+            DataService::get_category_range_data(
+                &state.pool,
+                start_d,
+                end_d,
+                tz_id,
+                &state.config_service,
+            )
+            .await?
         }
         Some("month") => {
-            DataService::get_category_year_data(&pool, start_d, tz_id, &config_service).await
+            DataService::get_category_year_data(
+                &state.pool,
+                start_d,
+                tz_id,
+                &state.config_service,
+            )
+            .await?
         }
-        _ => DataService::get_category_hours_data(&pool, start_d, tz_id, &config_service).await,
+        _ => {
+            DataService::get_category_hours_data(
+                &state.pool,
+                start_d,
+                tz_id,
+                &state.config_service,
+            )
+            .await?
+        }
     };
-    let columns = match columns {
-        Ok(cols) => cols,
-        Err(e) => return err_json(e),
-    };
-    let columns = match CategoryService::enrich_columns(&pool, columns).await {
-        Ok(cols) => cols,
-        Err(e) => return err_json(e),
-    };
+    let columns = CategoryService::enrich_columns(&state.pool, columns).await?;
 
-    let top = match DataService::get_date_range_log_list(&pool, start_d, end_d, q.take.unwrap_or(5), 0, tz_id, &config_service).await {
-        Ok(data) => data,
-        Err(e) => return err_json(e),
-    };
-    let app_count = match DataService::get_date_range_app_count(&pool, start_d, end_d, tz_id, &config_service).await {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
+    let top = DataService::get_date_range_log_list(
+        &state.pool,
+        start_d,
+        end_d,
+        q.take.unwrap_or(5),
+        0,
+        tz_id,
+        &state.config_service,
+    )
+    .await?;
+    let app_count = DataService::get_date_range_app_count(
+        &state.pool,
+        start_d,
+        end_d,
+        tz_id,
+        &state.config_service,
+    )
+    .await?;
 
     let mut app_count_prev = 0;
     let mut total_seconds_prev = 0.0;
@@ -168,80 +199,93 @@ async fn data_chart_bundle(
     if let (Some(ps), Some(pe)) = (q.prev_start, q.prev_end) {
         let ps_d = ps.date();
         let pe_d = pe.date();
-        app_count_prev = match DataService::get_date_range_app_count(&pool, ps_d, pe_d, tz_id, &config_service).await {
-            Ok(v) => v,
-            Err(e) => return err_json(e),
-        };
-        total_seconds_prev = match DataService::get_range_total_data(&pool, ps_d, pe_d, tz_id, &config_service).await {
-            Ok(rows) => rows.iter().sum(),
-            Err(e) => return err_json(e),
-        };
-        let (duration_total, sites_total, pages_total) =
-            match WebDataService::get_browse_totals(&pool, ps, pe, tz_id, &config_service).await {
-                Ok(v) => v,
-                Err(e) => return err_json(e),
-            };
+        app_count_prev = DataService::get_date_range_app_count(
+            &state.pool,
+            ps_d,
+            pe_d,
+            tz_id,
+            &state.config_service,
+        )
+        .await?;
+        total_seconds_prev = DataService::get_range_total_data(
+            &state.pool,
+            ps_d,
+            pe_d,
+            tz_id,
+            &state.config_service,
+        )
+        .await?
+        .iter()
+        .sum();
+        let (duration_total, sites_total, pages_total) = WebDataService::get_browse_totals(
+            &state.pool,
+            ps,
+            pe,
+            tz_id,
+            &state.config_service,
+        )
+        .await?;
         web_prev.duration_total = duration_total;
         web_prev.sites_total = sites_total;
         web_prev.pages_total = pages_total;
     }
 
-    Json(ApiResponse::ok(ChartBundle {
+    Ok(Json(ApiResponse::ok(ChartBundle {
         columns,
         top,
         app_count,
         app_count_prev,
         total_seconds_prev,
         web_prev,
-    }))
+    })))
 }
 
 async fn web_chart_bundle(
-    State(pool): State<SqlitePool>,
-    Extension(config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Query(q): Query<WebChartBundleQuery>,
-) -> Json<ApiResponse<WebChartBundle>> {
+) -> ApiResult<WebChartBundle> {
     let tz_id = &q.timezone;
     let start_d = q.start.date();
     let end_d = q.end.date();
 
-    let categories = match WebDataService::get_web_site_categories(&pool).await {
-        Ok(c) => (*c).clone(),
-        Err(e) => return err_json(e),
-    };
-    let category_statistics =
-        match WebDataService::get_categories_statistics(&pool, start_d, end_d, tz_id, &config_service).await {
-            Ok(data) => data,
-            Err(e) => return err_json(e),
-        };
-    let category_columns =
-        match WebDataService::get_browse_data_by_category_statistics(&pool, start_d, end_d, tz_id, &config_service).await
-        {
-            Ok(data) => data,
-            Err(e) => return err_json(e),
-        };
-    let top_sites = match WebDataService::get_date_range_web_site_list(
-        &pool,
+    let categories = (*WebDataService::get_web_site_categories(&state.pool).await?).clone();
+    let category_statistics = WebDataService::get_categories_statistics(
+        &state.pool,
+        start_d,
+        end_d,
+        tz_id,
+        &state.config_service,
+    )
+    .await?;
+    let category_columns = WebDataService::get_browse_data_by_category_statistics(
+        &state.pool,
+        start_d,
+        end_d,
+        tz_id,
+        &state.config_service,
+    )
+    .await?;
+    let top_sites = WebDataService::get_date_range_web_site_list(
+        &state.pool,
         start_d.and_hms_opt(0, 0, 0).unwrap(),
         end_d.and_hms_opt(0, 0, 0).unwrap(),
         q.take.unwrap_or(10),
         0,
         false,
         tz_id,
-        &config_service,
+        &state.config_service,
     )
-    .await
-    {
-        Ok(data) => data,
-        Err(e) => return err_json(e),
-    };
-    let (duration_total, sites_total, pages_total) =
-        match WebDataService::get_browse_totals(&pool, q.start, q.end, tz_id, &config_service).await {
-            Ok(v) => v,
-            Err(e) => return err_json(e),
-        };
+    .await?;
+    let (duration_total, sites_total, pages_total) = WebDataService::get_browse_totals(
+        &state.pool,
+        q.start,
+        q.end,
+        tz_id,
+        &state.config_service,
+    )
+    .await?;
 
-    Json(ApiResponse::ok(WebChartBundle {
+    Ok(Json(ApiResponse::ok(WebChartBundle {
         categories,
         category_statistics,
         category_columns,
@@ -249,67 +293,61 @@ async fn web_chart_bundle(
         duration_total,
         sites_total,
         pages_total,
-    }))
+    })))
 }
 
 async fn data_day_detail(
-    State(pool): State<SqlitePool>,
-    Extension(config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Query(q): Query<DayDetailQuery>,
-) -> Json<ApiResponse<DayDetailBundle>> {
+) -> ApiResult<DayDetailBundle> {
     let tz_id = &q.timezone;
     let d = q.date.date();
 
-    let apps = match DataService::get_date_range_log_list(&pool, d, d, 0, 0, tz_id, &config_service).await {
-        Ok(data) => data,
-        Err(e) => return err_json(e),
-    };
-    let sessions = match DataService::get_app_sessions(
-        &pool,
+    let apps = DataService::get_date_range_log_list(
+        &state.pool,
+        d,
+        d,
+        0,
+        0,
+        tz_id,
+        &state.config_service,
+    )
+    .await?;
+    let sessions = DataService::get_app_sessions(
+        &state.pool,
         d.and_hms_opt(0, 0, 0).unwrap(),
         d.and_hms_opt(23, 59, 59).unwrap(),
         tz_id,
-        &config_service,
+        &state.config_service,
     )
-    .await
-    {
-        Ok(data) => data,
-        Err(e) => return err_json(e),
-    };
+    .await?;
 
-    Json(ApiResponse::ok(DayDetailBundle { apps, sessions }))
+    Ok(Json(ApiResponse::ok(DayDetailBundle { apps, sessions })))
 }
 
 async fn categories_with_counts(
-    State(pool): State<SqlitePool>,
-) -> Json<ApiResponse<Vec<CategoryWithCount>>> {
-    match CategoryService::get_categories_with_counts(&pool).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => err_json(e),
-    }
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<CategoryWithCount>> {
+    Ok(Json(ApiResponse::ok(
+        CategoryService::get_categories_with_counts(&state.pool).await?,
+    )))
 }
 
 async fn web_categories_with_counts(
-    State(pool): State<SqlitePool>,
-) -> Json<ApiResponse<Vec<WebCategoryWithCount>>> {
-    match WebDataService::get_web_site_categories_with_counts(&pool).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => err_json(e),
-    }
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<WebCategoryWithCount>> {
+    Ok(Json(ApiResponse::ok(
+        WebDataService::get_web_site_categories_with_counts(&state.pool).await?,
+    )))
 }
 
 async fn batch_category(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Json(req): Json<BatchCategoryRequest>,
-) -> Json<ApiResponse<Vec<AppModel>>> {
-    match writer.batch_update_category(req).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => err_json(e),
-    }
-}
-
-fn err_json<T>(e: AppError) -> Json<ApiResponse<T>> {
-    Json(ApiResponse { code: 500, message: e.to_string(), data: None })
+) -> ApiResult<Vec<AppModel>> {
+    Ok(Json(ApiResponse::ok(
+        state.writer.batch_update_category(req).await?,
+    )))
 }
 
 #[cfg(test)]
@@ -319,7 +357,9 @@ mod tests {
     use axum::http::{header, Request, StatusCode};
     use chrono::Utc;
     use http_body_util::BodyExt;
+    use sqlx::SqlitePool;
     use tower::ServiceExt;
+    use crate::services::config::ConfigService;
 
     async fn bundle_app() -> (axum::Router, SqlitePool) {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -329,7 +369,6 @@ mod tests {
         crate::services::web_data::invalidate_web_category_cache().await;
 
         let now = Utc::now();
-        let today = now.date_naive();
 
         sqlx::query("INSERT INTO CategoryModels (Name, IconFile, Color, IsDirectoryMatch, Directories, IsSystem) VALUES ('工作', NULL, '#4a90d9', 0, '[]', 0)")
             .execute(&pool).await.unwrap();
@@ -354,16 +393,33 @@ mod tests {
             .bind(now)
             .execute(&pool).await.unwrap();
 
-        let root = std::env::temp_dir().join(format!("taix-bundles-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "taix-bundles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let config_service = Arc::new(ConfigService::new(&root));
         let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
+        let plugin_state = Arc::new(
+            crate::plugins::PluginState::init(&root.join("plugins"), &root.join("data"))
+                .await
+                .unwrap(),
+        );
+        let app_state = Arc::new(crate::AppState {
+            pool: pool.clone(),
+            writer,
+            config_service,
+            web_enabled_tx: tokio::sync::watch::channel(false).0,
+            plugin_state,
+        });
 
         let app = router()
             .merge(crate::routes::category_summary::router())
-            .with_state(pool.clone())
-            .layer(axum::extract::Extension(config_service))
-            .layer(axum::extract::Extension(writer));
+            .with_state(app_state);
         (app, pool)
     }
 
@@ -535,11 +591,13 @@ mod tests {
 #[cfg(test)]
 mod differential_tests {
     use super::*;
+    use crate::services::config::ConfigService;
     use crate::utils::{parse_timezone, tz_date_to_utc_range};
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
     use chrono::Utc;
     use http_body_util::BodyExt;
+    use sqlx::SqlitePool;
     use tower::ServiceExt;
 
     pub(super) async fn diff_app() -> (axum::Router, SqlitePool) {
@@ -602,10 +660,29 @@ mod differential_tests {
                 .execute(&pool).await.unwrap();
         }
 
-        let root = std::env::temp_dir().join(format!("taix-diff-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "taix-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let config_service = Arc::new(ConfigService::new(&root));
         let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
+        let plugin_state = Arc::new(
+            crate::plugins::PluginState::init(&root.join("plugins"), &root.join("data"))
+                .await
+                .unwrap(),
+        );
+        let app_state = Arc::new(crate::AppState {
+            pool: pool.clone(),
+            writer,
+            config_service,
+            web_enabled_tx: tokio::sync::watch::channel(false).0,
+            plugin_state,
+        });
 
         let app = router()
             .merge(crate::routes::data::router())
@@ -613,9 +690,7 @@ mod differential_tests {
             .merge(crate::routes::category::router())
             .merge(crate::routes::category_summary::router())
             .merge(crate::routes::app_data::router())
-            .with_state(pool.clone())
-            .layer(axum::extract::Extension(config_service))
-            .layer(axum::extract::Extension(writer));
+            .with_state(app_state);
         (app, pool)
     }
 
@@ -795,7 +870,7 @@ mod differential_tests {
     #[tokio::test]
     async fn day_detail_equal_old_range_and_sessions() {
         let (app, _pool) = diff_app().await;
-        let (start, _, tomorrow, tzq) = tz_params();
+        let (start, _, _tomorrow, tzq) = tz_params();
         let bundle = get(&app, &format!("/api/data/day-detail?date={start}&timezone={tzq}")).await;
 
         let old_range = get(&app, &format!("/api/data/range?start={start}&end={start}&take=-1&skip=-1&timezone={tzq}")).await;
@@ -910,7 +985,14 @@ mod differential_tests {
                 .bind(now).bind(app).bind(secs).execute(&pool).await.unwrap();
         }
 
-        let root = std::env::temp_dir().join(format!("taix-excl-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "taix-excl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -919,12 +1001,22 @@ mod differential_tests {
         ).unwrap();
         let config_service = Arc::new(ConfigService::new(&root));
         let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
+        let plugin_state = Arc::new(
+            crate::plugins::PluginState::init(&root.join("plugins"), &root.join("data"))
+                .await
+                .unwrap(),
+        );
+        let app_state = Arc::new(crate::AppState {
+            pool: pool.clone(),
+            writer,
+            config_service,
+            web_enabled_tx: tokio::sync::watch::channel(false).0,
+            plugin_state,
+        });
 
         let app = router()
             .merge(crate::routes::data::router())
-            .with_state(pool.clone())
-            .layer(axum::extract::Extension(config_service))
-            .layer(axum::extract::Extension(writer));
+            .with_state(app_state);
         let start = format!("{today}T00:00:00");
         let tzq = "UTC";
 
@@ -956,9 +1048,9 @@ mod differential_tests {
 #[cfg(test)]
 mod fixture_export {
     use super::differential_tests::{diff_app, get, tz_params};
-    use sqlx::SqlitePool;
 
     #[tokio::test]
+    #[ignore = "one-off fixture export; writes to /tmp/taix-fixtures"]
     async fn dump_response_fixtures() {
         let (app, pool) = diff_app().await;
         let (start, prev, _tomorrow, _tz) = tz_params();

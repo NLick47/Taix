@@ -1,17 +1,16 @@
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{Path, Query, State},
     routing::get,
     Json, Router,
 };
 use chrono::NaiveDateTime;
 use serde::Deserialize;
-use sqlx::SqlitePool;
 use std::sync::Arc;
 
 use crate::models::category_summary::{CategoryMemberModel, CategorySummaryModel};
-use crate::response::ApiResponse;
+use crate::response::{ApiResult, ApiResponse};
 use crate::services::category_summary::CategorySummaryService;
-use crate::services::config::ConfigService;
+use crate::AppState;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,7 +29,7 @@ struct SummaryQuery {
     timezone: String,
 }
 
-pub fn router() -> Router<SqlitePool> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/api/category/app/:id/summary",
@@ -51,75 +50,54 @@ pub fn router() -> Router<SqlitePool> {
 }
 
 async fn get_app_category_summary(
-    State(pool): State<SqlitePool>,
-    Extension(config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Query(q): Query<SummaryQuery>,
-) -> Json<ApiResponse<CategorySummaryModel>> {
-    match CategorySummaryService::get_app_category_summary(
-        &pool,
+) -> ApiResult<CategorySummaryModel> {
+    let mut data = CategorySummaryService::get_app_category_summary(
+        &state.pool,
         id,
         q.start.date(),
         q.end.date(),
         q.prev_start.map(|d| d.date()),
         q.prev_end.map(|d| d.date()),
         &q.timezone,
-        &config_service,
+        &state.config_service,
     )
-    .await
-    {
-        Ok(mut data) => {
-            attach_members(&pool, id, &q, &config_service, &mut data, true).await;
-            Json(ApiResponse::ok(data))
-        }
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+    .await?;
+    attach_members(&state, id, &q, &mut data, true).await?;
+    Ok(Json(ApiResponse::ok(data)))
 }
 
 async fn get_web_category_summary(
-    State(pool): State<SqlitePool>,
-    Extension(config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Query(q): Query<SummaryQuery>,
-) -> Json<ApiResponse<CategorySummaryModel>> {
-    match CategorySummaryService::get_web_category_summary(
-        &pool,
+) -> ApiResult<CategorySummaryModel> {
+    let mut data = CategorySummaryService::get_web_category_summary(
+        &state.pool,
         id,
         q.start.date(),
         q.end.date(),
         q.prev_start.map(|d| d.date()),
         q.prev_end.map(|d| d.date()),
         &q.timezone,
-        &config_service,
+        &state.config_service,
     )
-    .await
-    {
-        Ok(mut data) => {
-            attach_members(&pool, id, &q, &config_service, &mut data, false).await;
-            Json(ApiResponse::ok(data))
-        }
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+    .await?;
+    attach_members(&state, id, &q, &mut data, false).await?;
+    Ok(Json(ApiResponse::ok(data)))
 }
 
 async fn attach_members(
-    pool: &SqlitePool,
+    state: &AppState,
     id: i64,
     q: &SummaryQuery,
-    config_service: &Arc<ConfigService>,
     data: &mut CategorySummaryModel,
     is_app: bool,
-) {
+) -> Result<(), crate::error::AppError> {
     if !q.with_members {
-        return;
+        return Ok(());
     }
     let member_start = q.start.date().and_hms_opt(0, 0, 0).unwrap();
     let member_end = q
@@ -131,72 +109,63 @@ async fn attach_members(
         .unwrap();
     let members = if is_app {
         CategorySummaryService::get_app_category_members(
-            pool,
+            &state.pool,
             id,
             member_start,
             member_end,
             &q.timezone,
-            config_service,
+            &state.config_service,
             q.with_models,
         )
-        .await
+        .await?
     } else {
-        CategorySummaryService::get_web_category_members(pool, id, member_start, member_end, &q.timezone, q.with_models)
-            .await
+        CategorySummaryService::get_web_category_members(
+            &state.pool,
+            id,
+            member_start,
+            member_end,
+            &q.timezone,
+            &state.config_service,
+            q.with_models,
+        )
+        .await?
     };
-    match members {
-        Ok(m) => data.members = Some(m),
-        Err(e) => tracing::warn!("attach_members failed for category {}: {}", id, e),
-    }
+    data.members = Some(members);
+    Ok(())
 }
 
 async fn get_app_category_members(
-    State(pool): State<SqlitePool>,
-    Extension(config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Query(q): Query<SummaryQuery>,
-) -> Json<ApiResponse<Vec<CategoryMemberModel>>> {
-    match CategorySummaryService::get_app_category_members(
-        &pool,
+) -> ApiResult<Vec<CategoryMemberModel>> {
+    let data = CategorySummaryService::get_app_category_members(
+        &state.pool,
         id,
         q.start,
         q.end,
         &q.timezone,
-        &config_service,
+        &state.config_service,
         q.with_models,
     )
-    .await
-    {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+    .await?;
+    Ok(Json(ApiResponse::ok(data)))
 }
 
 async fn get_web_category_members(
-    State(pool): State<SqlitePool>,
-    Extension(_config_service): Extension<Arc<ConfigService>>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Query(q): Query<SummaryQuery>,
-) -> Json<ApiResponse<Vec<CategoryMemberModel>>> {
-    match CategorySummaryService::get_web_category_members(
-        &pool,
+) -> ApiResult<Vec<CategoryMemberModel>> {
+    let data = CategorySummaryService::get_web_category_members(
+        &state.pool,
         id,
         q.start,
         q.end,
         &q.timezone,
+        &state.config_service,
         q.with_models,
     )
-    .await
-    {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+    .await?;
+    Ok(Json(ApiResponse::ok(data)))
 }

@@ -23,7 +23,7 @@ pub fn push_command(
     let command = PluginCommand { seq, cmd, data };
 
     {
-        let mut queues = state.queues.lock().unwrap();
+        let mut queues = state.lock_queues();
         let queue = queues.entry(id.to_string()).or_default();
         while queue.log.len() >= constants::PLUGIN_COMMAND_QUEUE_MAX {
             if let Some(dropped) = queue.log.pop_front() {
@@ -105,8 +105,7 @@ pub async fn set_enabled(state: &PluginState, id: &str, enabled: bool) -> Result
     if !enabled {
         state.states.write().await.remove(id);
         // 禁用后旧指令不能留到重新启用时再执行
-        state.queues.lock().unwrap().remove(id);
-        state.notify.lock().unwrap().remove(id);
+        state.remove_runtime_state(id);
     }
 
     broadcast(
@@ -203,16 +202,15 @@ pub async fn upsert_record(
     .execute(&mut *conn)
     .await?;
 
-    // 写后即裁：上限必须随时成立，不能等每天的维护任务
-    if let Ok(trimmed) = trim_records_for(&mut *conn, plugin_id).await {
-        if trimmed > 0 {
-            tracing::debug!(
-                target: "taix_server::plugins",
-                "trimmed {} record(s) beyond the cap for '{}'",
-                trimmed,
-                plugin_id
-            );
-        }
+    // 写后即裁：上限必须随时成立，不能等每天的维护任务；裁剪出错随事务一起回滚
+    let trimmed = trim_records_for(&mut *conn, plugin_id).await?;
+    if trimmed > 0 {
+        tracing::debug!(
+            target: "taix_server::plugins",
+            "trimmed {} record(s) beyond the cap for '{}'",
+            trimmed,
+            plugin_id
+        );
     }
 
     Ok(())

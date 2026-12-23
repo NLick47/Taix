@@ -235,6 +235,28 @@ mod tests {
             b"{\"t\":\"app\",\"p\":\"a\"}\n{\"t\":\"current\",\"p\":\"b\"}\n"
         );
     }
+
+    #[test]
+    fn partial_send_only_retries_unsent_suffix() {
+        let batch = vec![
+            msg("{\"t\":\"app\",\"p\":\"a\"}\n"),
+            msg("{\"t\":\"app\",\"p\":\"b\"}\n"),
+            msg("{\"t\":\"current\",\"p\":\"c\"}\n"),
+        ];
+        assert_eq!(first_unsent_message(&batch, 0), 0);
+        // 第一条仅写了一半：整条重发
+        assert_eq!(first_unsent_message(&batch, 5), 0);
+        // 第一条完整：从第二条开始
+        assert_eq!(first_unsent_message(&batch, batch[0].data.len()), 1);
+        // 第二条写了一半：第一条不重发
+        assert_eq!(
+            first_unsent_message(&batch, batch[0].data.len() + 3),
+            1
+        );
+        // 全部写完
+        let total: usize = batch.iter().map(|m| m.data.len()).sum();
+        assert_eq!(first_unsent_message(&batch, total), batch.len());
+    }
 }
 
 fn send_batch(
@@ -254,12 +276,33 @@ fn send_batch(
     }
 
     let payload = build_payload(&batch);
-    match transport.send_all(&payload) {
+    match transport.send_all_tracked(&payload) {
         Ok(()) => Ok(()),
-        Err(e) => {
-            warn!(target: "message_queue", "Pipe send failed: {}", e);
+        Err((e, written)) => {
+            warn!(
+                target: "message_queue",
+                "Pipe send failed after {} bytes: {}", written, e
+            );
             transport.disconnect();
-            Err(batch)
+            let start = first_unsent_message(&batch, written);
+            if start >= batch.len() {
+                Ok(())
+            } else {
+                Err(batch[start..].to_vec())
+            }
         }
     }
+}
+
+/// 已写入前 `written` 字节时，第一条未完整写入的消息下标。
+/// 完整送达的消息不再重发，避免重连后重复执行；只写了半条的消息会被整条重发。
+fn first_unsent_message(batch: &[TimedMessage], written: usize) -> usize {
+    let mut end = 0usize;
+    for (idx, msg) in batch.iter().enumerate() {
+        end += msg.data.len();
+        if written < end {
+            return idx;
+        }
+    }
+    batch.len()
 }

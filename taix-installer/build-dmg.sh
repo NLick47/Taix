@@ -253,6 +253,16 @@ pkill -f "$SCRIPT_DIR/taix-monitor-macos" 2>/dev/null || true
 pkill -f "/Applications/TaixTools/taix-monitor-macos" 2>/dev/null || true
 pkill -f "$SCRIPT_DIR/plugins/" 2>/dev/null || true
 pkill -f "/Applications/TaixTools/plugins/" 2>/dev/null || true
+i=0
+while pgrep -f "$SCRIPT_DIR/plugins/" >/dev/null 2>&1 || pgrep -f "/Applications/TaixTools/plugins/" >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ "$i" -ge 5 ]; then
+        pkill -9 -f "$SCRIPT_DIR/plugins/" 2>/dev/null || true
+        pkill -9 -f "/Applications/TaixTools/plugins/" 2>/dev/null || true
+        break
+    fi
+    sleep 1
+done
 sleep 1
 
 echo "If Taix.app is running, quit and reopen it to use the new client."

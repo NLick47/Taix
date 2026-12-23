@@ -187,12 +187,65 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// taix-plugin-<id>.exe 由 shell 拉起，SDK 侧不会自行退出；卸载前必须显式结束，
-/// 否则进程可能在注册表清理后重新写入通知身份
+fn parse_plugin_process_pids(stdout: &str) -> Vec<String> {
+    let mut pids = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        let mut cols = line.split("\",\"");
+        let image = cols
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .trim()
+            .to_ascii_lowercase();
+        if !image.starts_with("taix-plugin-") {
+            continue;
+        }
+        let Some(pid) = cols.next().map(|s| s.trim_matches('"').trim()) else {
+            continue;
+        };
+        if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+            pids.push(pid.to_string());
+        }
+    }
+    pids
+}
+
+fn plugin_process_pids() -> Option<Vec<String>> {
+    let output = silent_cmd("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_plugin_process_pids(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// taix-plugin-<id>.exe 由 shell 拉起，SDK 侧不会自行退出；安装/更新/卸载前必须显式结束
 pub fn stop_plugin_processes() {
-    let _ = silent_cmd("taskkill")
-        .args(["/F", "/FI", "IMAGENAME eq taix-plugin-*"])
-        .output();
+    match plugin_process_pids() {
+        Some(pids) => {
+            for pid in pids {
+                let _ = silent_cmd("taskkill")
+                    .args(["/F", "/PID", &pid])
+                    .output();
+            }
+        }
+        None => {
+            let _ = silent_cmd("taskkill")
+                .args(["/F", "/IM", "taix-plugin-*.exe"])
+                .output();
+        }
+    }
+}
+
+/// 是否仍有 taix-plugin-* 进程存活（用于解压前确认旧插件已完全退出）。
+/// tasklist 查询失败时按“仍可能有进程”处理，不能把未知状态当成已退出。
+pub fn is_plugin_process_running() -> bool {
+    plugin_process_pids().map_or(true, |pids| !pids.is_empty())
 }
 
 /// 清理插件系统写入的 Toast 通知身份：共享的 Taix.Plugin（install.ps1 注册）
@@ -226,5 +279,21 @@ pub fn remove_plugin_notification_identity() {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plugin_pids_from_tasklist_csv() {
+        let stdout = "\"taix-plugin-reminder.exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"\r\n\
+\"Taix.exe\",\"5678\",\"Console\",\"1\",\"20,000 K\"\r\n\
+\"taix-plugin-demo.exe\",\"4321\",\"Console\",\"1\",\"5,000 K\"\r\n";
+        assert_eq!(
+            parse_plugin_process_pids(stdout),
+            vec!["1234".to_string(), "4321".to_string()]
+        );
     }
 }

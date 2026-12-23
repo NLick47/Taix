@@ -3,22 +3,19 @@ use axum::{
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Extension, Json, Router,
+    Json, Router,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::db_writer::WriteHandle;
-use crate::error::AppError;
 use crate::plugins::manifest;
 use crate::plugins::service;
-use crate::plugins::PluginState;
-use crate::response::ApiResponse;
+use crate::response::{ApiError, ApiResult, ApiResponse};
+use crate::AppState;
 
-pub fn router() -> Router<SqlitePool> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/plugins", get(list))
         .route("/api/plugins/:id", get(detail))
@@ -32,56 +29,33 @@ pub fn router() -> Router<SqlitePool> {
         .route("/api/plugins/:id/ui/*path", get(plugin_ui))
 }
 
-fn not_found(id: &str) -> Json<ApiResponse<Value>> {
-    Json(ApiResponse {
-        code: 404,
-        message: format!("plugin '{}' not found", id),
-        data: None,
-    })
+fn not_found(id: &str) -> ApiError {
+    ApiError::not_found(format!("plugin '{}' not found", id))
 }
 
-fn disabled(id: &str) -> Json<ApiResponse<Value>> {
-    Json(ApiResponse {
-        code: 409,
-        message: format!("plugin '{}' is disabled", id),
-        data: None,
-    })
+fn disabled(id: &str) -> ApiError {
+    ApiError::conflict(format!("plugin '{}' is disabled", id))
 }
 
-fn err(e: AppError) -> Json<ApiResponse<Value>> {
-    let code = match e {
-        AppError::Business(_) => 400,
-        _ => 500,
-    };
-    Json(ApiResponse {
-        code,
-        message: e.to_string(),
-        data: None,
-    })
+fn ok<T: serde::Serialize>(data: T) -> ApiResult<Value> {
+    let value = serde_json::to_value(data)
+        .map_err(|e| ApiError::internal(format!("序列化响应失败: {}", e)))?;
+    Ok(Json(ApiResponse::ok(value)))
 }
 
-fn ok<T: serde::Serialize>(data: T) -> Json<ApiResponse<Value>> {
-    match serde_json::to_value(data) {
-        Ok(value) => Json(ApiResponse::ok(value)),
-        Err(e) => err(AppError::Internal(format!("序列化响应失败: {}", e))),
-    }
+fn ok_empty() -> ApiResult<Value> {
+    Ok(Json(ApiResponse::ok(Value::Null)))
 }
 
-fn ok_empty() -> Json<ApiResponse<Value>> {
-    Json(ApiResponse::ok(Value::Null))
-}
-
-async fn list(
-    Extension(state): Extension<Arc<PluginState>>,
-) -> Json<ApiResponse<Value>> {
-    state.rescan_throttled().await;
-    let manifests = state.list_manifests().await;
+async fn list(State(state): State<Arc<AppState>>) -> ApiResult<Value> {
+    state.plugin_state.rescan_throttled().await;
+    let manifests = state.plugin_state.list_manifests().await;
     let mut items = Vec::with_capacity(manifests.len());
 
     for m in &manifests {
-        let enabled = service::is_enabled(&state, &m.id).await;
-        let config = service::get_config(&state, &m.id).await;
-        let status = service::get_status(&state, &m.id).await;
+        let enabled = service::is_enabled(&state.plugin_state, &m.id).await;
+        let config = service::get_config(&state.plugin_state, &m.id).await;
+        let status = service::get_status(&state.plugin_state, &m.id).await;
         items.push(json!({
             "id": m.id,
             "name": m.name,
@@ -95,24 +69,23 @@ async fn list(
         }));
     }
 
-    Json(ApiResponse::ok(Value::Array(items)))
+    ok(Value::Array(items))
 }
 
 async fn detail(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    State(pool): State<SqlitePool>,
-    Extension(state): Extension<Arc<PluginState>>,
-) -> Json<ApiResponse<Value>> {
-    let Some(m) = state.manifest_or_rescan(&id).await else {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    let Some(m) = state.plugin_state.manifest_or_rescan(&id).await else {
+        return Err(not_found(&id));
     };
 
-    let enabled = service::is_enabled(&state, &id).await;
-    let config = service::get_config(&state, &id).await;
-    let status = service::get_status(&state, &id).await;
-    let records = service::get_records(&pool, &id, None).await.unwrap_or_default();
+    let enabled = service::is_enabled(&state.plugin_state, &id).await;
+    let config = service::get_config(&state.plugin_state, &id).await;
+    let status = service::get_status(&state.plugin_state, &id).await;
+    let records = service::get_records(&state.pool, &id, None).await?;
 
-    Json(ApiResponse::ok(json!({
+    ok(json!({
         "id": m.id,
         "name": m.name,
         "version": m.version,
@@ -126,17 +99,17 @@ async fn detail(
         "configVersion": config.version,
         "status": status,
         "records": records,
-    })))
+    }))
 }
 
 async fn get_config(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(state): Extension<Arc<PluginState>>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
-    ok(service::get_config(&state, &id).await)
+    ok(service::get_config(&state.plugin_state, &id).await)
 }
 
 #[derive(Deserialize)]
@@ -145,18 +118,16 @@ struct SaveConfigRequest {
 }
 
 async fn save_config(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(state): Extension<Arc<PluginState>>,
     Json(req): Json<SaveConfigRequest>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
 
-    match service::save_config(&state, &id, req.values).await {
-        Ok(version) => Json(ApiResponse::ok(json!({ "configVersion": version }))),
-        Err(e) => err(e),
-    }
+    let version = service::save_config(&state.plugin_state, &id, req.values).await?;
+    ok(json!({ "configVersion": version }))
 }
 
 #[derive(Deserialize)]
@@ -165,31 +136,28 @@ struct SetEnabledRequest {
 }
 
 async fn set_enabled(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(state): Extension<Arc<PluginState>>,
     Json(req): Json<SetEnabledRequest>,
-) -> Json<ApiResponse<Value>> {
-    let Some(m) = state.manifest_or_rescan(&id).await else {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    let Some(m) = state.plugin_state.manifest_or_rescan(&id).await else {
+        return Err(not_found(&id));
     };
     if req.enabled {
-        let Some(dir) = state.plugin_dir_or_rescan(&id).await else {
-            return not_found(&id);
+        let Some(dir) = state.plugin_state.plugin_dir_or_rescan(&id).await else {
+            return Err(not_found(&id));
         };
         if manifest::resolve_entry(&dir, &m.entry).is_none() {
-            return Json(ApiResponse {
-                code: 400,
-                message: format!("plugin '{}': entry '{}' not found", id, m.entry),
-                data: None,
-            });
+            return Err(ApiError::business(format!(
+                "plugin '{}': entry '{}' not found",
+                id, m.entry
+            )));
         }
     }
 
-    match service::set_enabled(&state, &id, req.enabled).await {
-        // 启停由 shell 轮询 registry 生效
-        Ok(()) => ok_empty(),
-        Err(e) => err(e),
-    }
+    // 启停由 shell 轮询 registry 生效
+    service::set_enabled(&state.plugin_state, &id, req.enabled).await?;
+    ok_empty()
 }
 
 #[derive(Deserialize)]
@@ -200,49 +168,45 @@ struct CommandRequest {
 }
 
 async fn post_command(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(state): Extension<Arc<PluginState>>,
     Json(req): Json<CommandRequest>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
-    if !service::is_enabled(&state, &id).await {
-        return disabled(&id);
+    if !service::is_enabled(&state.plugin_state, &id).await {
+        return Err(disabled(&id));
     }
 
     let cmd = req.cmd.trim().to_string();
     if cmd.is_empty() || cmd.len() > 64 {
-        return Json(ApiResponse {
-            code: 400,
-            message: "cmd 不能为空且不超过 64 字符".to_string(),
-            data: None,
-        });
+        return Err(ApiError::business("cmd 不能为空且不超过 64 字符"));
     }
 
-    let command = service::push_command(&state, &id, cmd, req.data);
+    let command = service::push_command(&state.plugin_state, &id, cmd, req.data);
     ok(command)
 }
 
 async fn poll(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(state): Extension<Arc<PluginState>>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
-    if !service::is_enabled(&state, &id).await {
-        return disabled(&id);
+    if !service::is_enabled(&state.plugin_state, &id).await {
+        return Err(disabled(&id));
     }
 
-    let config = service::get_config(&state, &id).await;
-    let commands = service::take_commands(&state, &id);
+    let config = service::get_config(&state.plugin_state, &id).await;
+    let commands = service::take_commands(&state.plugin_state, &id);
 
-    Json(ApiResponse::ok(json!({
+    ok(json!({
         "config": config,
         "configVersion": config.version,
         "commands": commands,
-    })))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -253,39 +217,35 @@ struct ReportEventRequest {
 }
 
 async fn report_event(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(state): Extension<Arc<PluginState>>,
     Json(req): Json<ReportEventRequest>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
-    if !service::is_enabled(&state, &id).await {
-        return disabled(&id);
+    if !service::is_enabled(&state.plugin_state, &id).await {
+        return Err(disabled(&id));
     }
 
     let state_name = req.state.trim().to_string();
     if state_name.is_empty() || state_name.len() > 64 {
-        return Json(ApiResponse {
-            code: 400,
-            message: "state 不能为空且不超过 64 字符".to_string(),
-            data: None,
-        });
+        return Err(ApiError::business("state 不能为空且不超过 64 字符"));
     }
 
-    service::set_plugin_state(&state, &id, state_name, req.data).await;
+    service::set_plugin_state(&state.plugin_state, &id, state_name, req.data).await;
     ok_empty()
 }
 
 async fn get_state(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(state): Extension<Arc<PluginState>>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
 
-    let status = service::get_status(&state, &id).await;
+    let status = service::get_status(&state.plugin_state, &id).await;
     ok(status)
 }
 
@@ -296,47 +256,39 @@ struct UpsertRecordRequest {
 }
 
 async fn upsert_record(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Extension(writer): Extension<WriteHandle>,
-    Extension(state): Extension<Arc<PluginState>>,
     Json(req): Json<UpsertRecordRequest>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
 
     let key = req.key.trim().to_string();
     if key.is_empty() || key.len() > 128 {
-        return Json(ApiResponse {
-            code: 400,
-            message: "key 不能为空且不超过 128 字符".to_string(),
-            data: None,
-        });
+        return Err(ApiError::business("key 不能为空且不超过 128 字符"));
     }
 
-    match writer.upsert_plugin_record(&id, &key, &req.value).await {
-        Ok(()) => ok_empty(),
-        Err(e) => err(e),
-    }
+    state
+        .writer
+        .upsert_plugin_record(&id, &key, &req.value)
+        .await?;
+    ok_empty()
 }
 
 async fn get_records(
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    State(pool): State<SqlitePool>,
-    Extension(state): Extension<Arc<PluginState>>,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
-) -> Json<ApiResponse<Value>> {
-    if state.manifest_or_rescan(&id).await.is_none() {
-        return not_found(&id);
+) -> ApiResult<Value> {
+    if state.plugin_state.manifest_or_rescan(&id).await.is_none() {
+        return Err(not_found(&id));
     }
 
     // 缺省返回全部
     let key = params.get("key").cloned();
-
-    match service::get_records(&pool, &id, key.as_deref()).await {
-        Ok(rows) => ok(rows),
-        Err(e) => err(e),
-    }
+    let rows = service::get_records(&state.pool, &id, key.as_deref()).await?;
+    ok(rows)
 }
 
 /// 插件自带配置 UI 的资源上限，防误放整包资源
@@ -394,10 +346,10 @@ fn asset_status(status: StatusCode, msg: &str) -> Response {
 /// 插件自带配置 UI 的静态资源，只读 <插件目录>/ui/ 下的普通文件
 /// 动态 import 是同源 GET，origin_check 对 GET 放行
 async fn plugin_ui(
+    State(state): State<Arc<AppState>>,
     Path((id, path)): Path<(String, String)>,
-    Extension(state): Extension<Arc<PluginState>>,
 ) -> Response {
-    let Some(dir) = state.plugin_dir_or_rescan(&id).await else {
+    let Some(dir) = state.plugin_state.plugin_dir_or_rescan(&id).await else {
         return asset_status(StatusCode::NOT_FOUND, "plugin not found");
     };
 
@@ -496,7 +448,10 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
+    use sqlx::SqlitePool;
     use tower::ServiceExt;
+    use crate::plugins::PluginState;
+    use crate::services::config::ConfigService;
 
     /// 隔离的插件目录 + 内存库，挂真实路由覆盖路由注册与响应头
     async fn ui_test_app(root: &std::path::Path) -> axum::Router {
@@ -512,9 +467,18 @@ mod tests {
 
         let data_dir = root.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let state = Arc::new(PluginState::init(&plugins_dir, &data_dir).await.unwrap());
+        let plugin_state = Arc::new(PluginState::init(&plugins_dir, &data_dir).await.unwrap());
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        router().with_state(pool).layer(Extension(state))
+        crate::migrations::run(&pool, "UTC").await.unwrap();
+        let writer = crate::db_writer::DbWriter::start(pool.clone()).await.unwrap();
+        let app_state = Arc::new(crate::AppState {
+            pool: pool.clone(),
+            writer,
+            config_service: Arc::new(ConfigService::new(&data_dir)),
+            web_enabled_tx: tokio::sync::watch::channel(false).0,
+            plugin_state,
+        });
+        router().with_state(app_state)
     }
 
     async fn get(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {

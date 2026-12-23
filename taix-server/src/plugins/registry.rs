@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::fs;
@@ -7,16 +8,17 @@ use tokio::fs;
 use crate::error::AppError;
 
 /// 启用状态与配置的唯一权威存储；仅 server 写，shell 只读 enabled
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginRegistry {
-    pub version: u32,
     /// 缺省 = 未启用
     #[serde(default)]
     pub enabled: HashMap<String, bool>,
     #[serde(default)]
     pub configs: HashMap<String, PluginConfig>,
 }
+
+static REGISTRY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,16 +32,6 @@ impl Default for PluginConfig {
         Self {
             version: 0,
             values: serde_json::Value::Object(serde_json::Map::new()),
-        }
-    }
-}
-
-impl Default for PluginRegistry {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            enabled: HashMap::new(),
-            configs: HashMap::new(),
         }
     }
 }
@@ -95,17 +87,20 @@ pub async fn persist(data_dir: &Path, registry: &PluginRegistry) -> Result<(), A
     let content = serde_json::to_string_pretty(registry)
         .map_err(|e| AppError::Internal(format!("序列化 registry 失败: {}", e)))?;
 
-    let temp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&temp_path, content)
-        .await
-        .map_err(|e| AppError::Internal(format!("写入 registry 临时文件失败: {}", e)))?;
+    let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+    if let Err(e) = fs::write(&temp_path, content).await {
+        let _ = fs::remove_file(&temp_path).await;
+        return Err(AppError::Internal(format!(
+            "写入 registry 临时文件失败: {}",
+            e
+        )));
+    }
 
-    fs::rename(&temp_path, &path)
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&temp_path);
-            AppError::Internal(format!("替换 registry 失败: {}", e))
-        })?;
+    if let Err(e) = fs::rename(&temp_path, &path).await {
+        let _ = fs::remove_file(&temp_path).await;
+        return Err(AppError::Internal(format!("替换 registry 失败: {}", e)));
+    }
 
     Ok(())
 }

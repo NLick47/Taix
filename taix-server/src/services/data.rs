@@ -16,6 +16,64 @@ use crate::utils::{
 };
 use crate::bind_excluded;
 
+async fn load_total_time_rows(
+    pool: &SqlitePool,
+    utc_start: DateTime<Utc>,
+    utc_end: DateTime<Utc>,
+    excluded_vec: &[i64],
+) -> Result<Vec<(DateTime<Utc>, i64)>, AppError> {
+    let sql = format!(
+        "SELECT DataTime, SUM(Time) as total FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ?{} GROUP BY DataTime",
+        excluded_clause("AppModelID", excluded_vec)
+    );
+    let rows = bind_excluded!(
+        sqlx::query_as::<_, (DateTime<Utc>, i64)>(&sql)
+            .bind(utc_start)
+            .bind(utc_end),
+        excluded_vec
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+async fn load_category_time_rows(
+    pool: &SqlitePool,
+    utc_start: DateTime<Utc>,
+    utc_end: DateTime<Utc>,
+    excluded_vec: &[i64],
+) -> Result<Vec<(i64, DateTime<Utc>, i64)>, AppError> {
+    let sql = format!(
+        r#"
+        SELECT a.CategoryID, h.DataTime, SUM(h.Time) as total
+        FROM HoursLogModels h
+        JOIN AppModels a ON h.AppModelID = a.ID
+        WHERE h.DataTime >= ? AND h.DataTime < ?{}
+        GROUP BY a.CategoryID, h.DataTime
+        "#,
+        excluded_clause("h.AppModelID", excluded_vec)
+    );
+    let rows = bind_excluded!(
+        sqlx::query_as::<_, (i64, DateTime<Utc>, i64)>(&sql)
+            .bind(utc_start)
+            .bind(utc_end),
+        excluded_vec
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+fn columns_from_map(map: HashMap<i64, Vec<f64>>) -> Vec<ColumnDataModel> {
+    map.into_iter()
+        .map(|(cat_id, values)| ColumnDataModel {
+            app_id: None,
+            category_id: Some(cat_id),
+            values,
+        })
+        .collect()
+}
+
 pub struct DataService;
 
 /// 进行中会话：进程与开始时间（epoch 秒）
@@ -232,8 +290,7 @@ impl DataService {
 
         // 小范围（≤31天）：从 HoursLogModels 精确查询，SQL 层过滤排除应用
         // 大范围（>31天）：从 DailyLogModels 查询，SQL 层过滤排除应用
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
 
         let agg_rows: Vec<AggJoinRow> = if days <= 31 {
             let utc_start = tz_date_to_utc_range(start, &tz).0;
@@ -499,7 +556,7 @@ impl DataService {
         .fetch_all(pool)
         .await?;
 
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
+        let excluded = config_service.get_excluded_app_id_set(pool).await?;
 
         let target_date = time.date();
         let target_hour = time.hour();
@@ -536,7 +593,7 @@ impl DataService {
             .fetch_all(pool)
             .await?;
 
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
+        let excluded = config_service.get_excluded_app_id_set(pool).await?;
 
         let result: Vec<HoursLogModel> = logs
             .into_iter()
@@ -555,35 +612,12 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<f64>, AppError> {
         debug!("get_range_total_data: start={} end={}", start, end);
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
-        let has_excluded = !excluded_vec.is_empty();
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
+        let tz = parse_timezone(tz_id);
+        let (utc_start, utc_end) = tz_date_to_utc_range(start, &tz);
+        let rows = load_total_time_rows(pool, utc_start, utc_end, &excluded_vec).await?;
 
         if start == end {
-            let tz = parse_timezone(tz_id);
-            let (utc_start, utc_end) = tz_date_to_utc_range(start, &tz);
-
-            let rows: Vec<(DateTime<Utc>, i64)> = if !has_excluded {
-                sqlx::query_as(
-                    "SELECT DataTime, SUM(Time) as total FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ? GROUP BY DataTime"
-                )
-                .bind(utc_start).bind(utc_end)
-                .fetch_all(pool).await?
-            } else {
-                let sql = format!(
-                    "SELECT DataTime, SUM(Time) as total FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ?{} GROUP BY DataTime",
-                    excluded_clause("AppModelID", &excluded_vec)
-                );
-                bind_excluded!(
-                    sqlx::query_as::<_, (DateTime<Utc>, i64)>(&sql)
-                        .bind(utc_start)
-                        .bind(utc_end),
-                    &excluded_vec
-                )
-                .fetch_all(pool)
-                .await?
-            };
-
             // 按桶记录的时间归到本地小时 半小时时区和 DST 回拨都能对上
             let mut result = vec![0.0; 24];
             for (utc_dt, total) in rows {
@@ -594,31 +628,6 @@ impl DataService {
             }
             Ok(result)
         } else {
-            let tz = parse_timezone(tz_id);
-            let utc_start = tz_date_to_utc_range(start, &tz).0;
-            let utc_end = tz_date_to_utc_range(end, &tz).1;
-
-            let rows: Vec<(DateTime<Utc>, i64)> = if !has_excluded {
-                sqlx::query_as(
-                    "SELECT DataTime, SUM(Time) as total FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ? GROUP BY DataTime"
-                )
-                .bind(utc_start).bind(utc_end)
-                .fetch_all(pool).await?
-            } else {
-                let sql = format!(
-                    "SELECT DataTime, SUM(Time) as total FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ?{} GROUP BY DataTime",
-                    excluded_clause("AppModelID", &excluded_vec)
-                );
-                bind_excluded!(
-                    sqlx::query_as::<_, (DateTime<Utc>, i64)>(&sql)
-                        .bind(utc_start)
-                        .bind(utc_end),
-                    &excluded_vec
-                )
-                .fetch_all(pool)
-                .await?
-            };
-
             let days = (end - start).num_days() + 1;
             let mut result = vec![0.0; days as usize];
             for (utc_dt, total) in rows {
@@ -639,36 +648,13 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<f64>, AppError> {
         debug!("get_month_total_data: year={}", year);
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
-        let has_excluded = !excluded_vec.is_empty();
-
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let year_start = NaiveDate::from_ymd_opt(year.year(), 1, 1).unwrap();
         let year_end = NaiveDate::from_ymd_opt(year.year(), 12, 31).unwrap();
         let utc_start = tz_date_to_utc_range(year_start, &tz).0;
         let utc_end = tz_date_to_utc_range(year_end, &tz).1;
-
-        let rows: Vec<(DateTime<Utc>, i64)> = if !has_excluded {
-            sqlx::query_as(
-                "SELECT DataTime, SUM(Time) as total FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ? GROUP BY DataTime"
-            )
-            .bind(utc_start).bind(utc_end)
-            .fetch_all(pool).await?
-        } else {
-            let sql = format!(
-                "SELECT DataTime, SUM(Time) as total FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ?{} GROUP BY DataTime",
-                excluded_clause("AppModelID", &excluded_vec)
-            );
-            bind_excluded!(
-                sqlx::query_as::<_, (DateTime<Utc>, i64)>(&sql)
-                    .bind(utc_start)
-                    .bind(utc_end),
-                &excluded_vec
-            )
-            .fetch_all(pool)
-            .await?
-        };
+        let rows = load_total_time_rows(pool, utc_start, utc_end, &excluded_vec).await?;
 
         let mut result = vec![0.0; 12];
         for (utc_dt, total) in rows {
@@ -678,7 +664,6 @@ impl DataService {
                 result[month - 1] += total as f64;
             }
         }
-
         Ok(result)
     }
 
@@ -693,37 +678,22 @@ impl DataService {
             "get_date_range_app_count: start={} end={} tz={}",
             start, end, tz_id
         );
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
-        let has_excluded = !excluded_vec.is_empty();
-
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_date_to_utc_range(start, &tz).0;
         let utc_end = tz_date_to_utc_range(end, &tz).1;
-
-        let count: i64 = if !has_excluded {
-            sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT AppModelID) FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ? AND AppModelID != 0",
-            )
-            .bind(utc_start)
-            .bind(utc_end)
-            .fetch_one(pool)
-            .await?
-        } else {
-            let sql = format!(
-                "SELECT COUNT(DISTINCT AppModelID) FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ? AND AppModelID != 0{}",
-                excluded_clause("AppModelID", &excluded_vec)
-            );
-            bind_excluded!(
-                sqlx::query_scalar::<_, i64>(&sql)
-                    .bind(utc_start)
-                    .bind(utc_end),
-                &excluded_vec
-            )
-            .fetch_one(pool)
-            .await?
-        };
-
+        let sql = format!(
+            "SELECT COUNT(DISTINCT AppModelID) FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ? AND AppModelID != 0{}",
+            excluded_clause("AppModelID", &excluded_vec)
+        );
+        let count: i64 = bind_excluded!(
+            sqlx::query_scalar::<_, i64>(&sql)
+                .bind(utc_start)
+                .bind(utc_end),
+            &excluded_vec
+        )
+        .fetch_one(pool)
+        .await?;
         Ok(count)
     }
 
@@ -734,47 +704,10 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_category_hours_data: date={}", date);
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
-        let has_excluded = !excluded_vec.is_empty();
-
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = tz_date_to_utc_range(date, &tz);
-
-        let rows: Vec<(i64, DateTime<Utc>, i64)> = if !has_excluded {
-            sqlx::query_as(
-                r#"
-                SELECT a.CategoryID, h.DataTime, SUM(h.Time) as total
-                FROM HoursLogModels h
-                JOIN AppModels a ON h.AppModelID = a.ID
-                WHERE h.DataTime >= ? AND h.DataTime < ?
-                GROUP BY a.CategoryID, h.DataTime
-                "#,
-            )
-            .bind(utc_start)
-            .bind(utc_end)
-            .fetch_all(pool)
-            .await?
-        } else {
-            let sql = format!(
-                r#"
-                SELECT a.CategoryID, h.DataTime, SUM(h.Time) as total
-                FROM HoursLogModels h
-                JOIN AppModels a ON h.AppModelID = a.ID
-                WHERE h.DataTime >= ? AND h.DataTime < ?{}
-                GROUP BY a.CategoryID, h.DataTime
-                "#,
-                excluded_clause("h.AppModelID", &excluded_vec)
-            );
-            bind_excluded!(
-                sqlx::query_as::<_, (i64, DateTime<Utc>, i64)>(&sql)
-                    .bind(utc_start)
-                    .bind(utc_end),
-                &excluded_vec
-            )
-            .fetch_all(pool)
-            .await?
-        };
+        let rows = load_category_time_rows(pool, utc_start, utc_end, &excluded_vec).await?;
 
         let mut map: HashMap<i64, Vec<f64>> = HashMap::new();
         for (cat_id, utc_dt, total) in rows {
@@ -784,17 +717,7 @@ impl DataService {
                 entry[local_hour] += total as f64;
             }
         }
-
-        let mut list = Vec::new();
-        for (cat_id, values) in map {
-            list.push(ColumnDataModel {
-                app_id: None,
-                category_id: Some(cat_id),
-                values,
-            });
-        }
-
-        Ok(list)
+        Ok(columns_from_map(map))
     }
 
     pub async fn get_category_range_data(
@@ -805,52 +728,14 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_category_range_data: start={} end={}", start, end);
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
-        let has_excluded = !excluded_vec.is_empty();
-
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_date_to_utc_range(start, &tz).0;
         let utc_end = tz_date_to_utc_range(end, &tz).1;
-
-        let rows: Vec<(i64, DateTime<Utc>, i64)> = if !has_excluded {
-            sqlx::query_as(
-                r#"
-                SELECT a.CategoryID, h.DataTime, SUM(h.Time) as total
-                FROM HoursLogModels h
-                JOIN AppModels a ON h.AppModelID = a.ID
-                WHERE h.DataTime >= ? AND h.DataTime < ?
-                GROUP BY a.CategoryID, h.DataTime
-                "#,
-            )
-            .bind(utc_start)
-            .bind(utc_end)
-            .fetch_all(pool)
-            .await?
-        } else {
-            let sql = format!(
-                r#"
-                SELECT a.CategoryID, h.DataTime, SUM(h.Time) as total
-                FROM HoursLogModels h
-                JOIN AppModels a ON h.AppModelID = a.ID
-                WHERE h.DataTime >= ? AND h.DataTime < ?{}
-                GROUP BY a.CategoryID, h.DataTime
-                "#,
-                excluded_clause("h.AppModelID", &excluded_vec)
-            );
-            bind_excluded!(
-                sqlx::query_as::<_, (i64, DateTime<Utc>, i64)>(&sql)
-                    .bind(utc_start)
-                    .bind(utc_end),
-                &excluded_vec
-            )
-            .fetch_all(pool)
-            .await?
-        };
+        let rows = load_category_time_rows(pool, utc_start, utc_end, &excluded_vec).await?;
 
         let days = (end - start).num_days() + 1;
         let mut map: HashMap<i64, Vec<f64>> = HashMap::new();
-
         for (cat_id, utc_dt, total) in rows {
             let local_date = utc_dt.with_timezone(&tz).date_naive();
             if local_date >= start && local_date <= end {
@@ -861,17 +746,7 @@ impl DataService {
                 entry[index] += total as f64;
             }
         }
-
-        let mut list = Vec::new();
-        for (cat_id, values) in map {
-            list.push(ColumnDataModel {
-                app_id: None,
-                category_id: Some(cat_id),
-                values,
-            });
-        }
-
-        Ok(list)
+        Ok(columns_from_map(map))
     }
 
     pub async fn get_category_year_data(
@@ -881,50 +756,13 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_category_year_data: date={}", date);
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
-        let excluded_vec: Vec<i64> = excluded.into_iter().collect();
-        let has_excluded = !excluded_vec.is_empty();
-
+        let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let year_start = NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap();
         let year_end = NaiveDate::from_ymd_opt(date.year(), 12, 31).unwrap();
         let utc_start = tz_date_to_utc_range(year_start, &tz).0;
         let utc_end = tz_date_to_utc_range(year_end, &tz).1;
-
-        let rows: Vec<(i64, DateTime<Utc>, i64)> = if !has_excluded {
-            sqlx::query_as(
-                r#"
-                SELECT a.CategoryID, h.DataTime, SUM(h.Time) as total
-                FROM HoursLogModels h
-                JOIN AppModels a ON h.AppModelID = a.ID
-                WHERE h.DataTime >= ? AND h.DataTime < ?
-                GROUP BY a.CategoryID, h.DataTime
-                "#,
-            )
-            .bind(utc_start)
-            .bind(utc_end)
-            .fetch_all(pool)
-            .await?
-        } else {
-            let sql = format!(
-                r#"
-                SELECT a.CategoryID, h.DataTime, SUM(h.Time) as total
-                FROM HoursLogModels h
-                JOIN AppModels a ON h.AppModelID = a.ID
-                WHERE h.DataTime >= ? AND h.DataTime < ?{}
-                GROUP BY a.CategoryID, h.DataTime
-                "#,
-                excluded_clause("h.AppModelID", &excluded_vec)
-            );
-            bind_excluded!(
-                sqlx::query_as::<_, (i64, DateTime<Utc>, i64)>(&sql)
-                    .bind(utc_start)
-                    .bind(utc_end),
-                &excluded_vec
-            )
-            .fetch_all(pool)
-            .await?
-        };
+        let rows = load_category_time_rows(pool, utc_start, utc_end, &excluded_vec).await?;
 
         let mut map: HashMap<i64, Vec<f64>> = HashMap::new();
         for (cat_id, utc_dt, total) in rows {
@@ -935,17 +773,7 @@ impl DataService {
                 entry[month - 1] += total as f64;
             }
         }
-
-        let mut list = Vec::new();
-        for (cat_id, values) in map {
-            list.push(ColumnDataModel {
-                app_id: None,
-                category_id: Some(cat_id),
-                values,
-            });
-        }
-
-        Ok(list)
+        Ok(columns_from_map(map))
     }
 
     pub async fn get_app_day_data(
@@ -1107,7 +935,7 @@ impl DataService {
         .fetch_all(pool)
         .await?;
 
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
+        let excluded = config_service.get_excluded_app_id_set(pool).await?;
 
         // 内存聚合 daily_groups，保留 JOIN 到的应用信息
         let mut daily_groups: HashMap<(NaiveDate, i64), (i64, Option<AppModel>)> = HashMap::new();
@@ -1206,7 +1034,7 @@ impl DataService {
         .fetch_all(pool)
         .await?;
 
-        let excluded = config_service.get_excluded_app_id_set(pool).await;
+        let excluded = config_service.get_excluded_app_id_set(pool).await?;
 
         let mut result: Vec<AppSessionModel> = sessions
             .into_iter()

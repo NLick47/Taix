@@ -19,7 +19,7 @@ use crate::services::web_domain::{
     clean_title, extract_domain, extract_site_name, host_without_port,
     is_loopback_site_domain, is_placeholder_site_title,
 };
-use crate::utils::{excluded_clause, parse_timezone, tz_day_end, tz_day_start, tz_naive_to_utc};
+use crate::utils::{excluded_clause, parse_timezone, tz_date_to_utc_range, tz_naive_to_utc};
 use crate::bind_excluded;
 
 static WEB_CATEGORY_CACHE: std::sync::OnceLock<RwLock<Option<Arc<Vec<WebSiteCategoryModel>>>>> = std::sync::OnceLock::new();
@@ -58,36 +58,48 @@ pub(crate) async fn invalidate_url_match_cache() {
 pub(crate) async fn invalidate_web_caches() {
     invalidate_web_category_cache().await;
     invalidate_url_match_cache().await;
+    invalidate_excluded_site_cache().await;
 }
 
 static EXCLUDED_SITE_IDS_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<(Vec<i64>, std::time::Instant)>>> =
     std::sync::OnceLock::new();
 
-async fn get_excluded_site_ids(
+pub(crate) async fn invalidate_excluded_site_cache() {
+    let cache = EXCLUDED_SITE_IDS_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut cached) = cache.write() {
+        *cached = None;
+    }
+}
+
+pub(crate) async fn get_excluded_site_ids(
     pool: &SqlitePool,
     config_service: &ConfigService,
-) -> Vec<i64> {
+) -> Result<Vec<i64>, AppError> {
     const MAX_EXCLUDED_IDS: usize = 900;
+    #[cfg(not(test))]
     const TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+    #[cfg(not(test))]
     let cache = EXCLUDED_SITE_IDS_CACHE.get_or_init(|| std::sync::RwLock::new(None));
-    if let Ok(cached) = cache.read() {
-        if let Some((ids, at)) = cached.as_ref() {
-            if at.elapsed() < TTL {
-                return ids.clone();
+    #[cfg(not(test))]
+    {
+        if let Ok(cached) = cache.read() {
+            if let Some((ids, at)) = cached.as_ref() {
+                if at.elapsed() < TTL {
+                    return Ok(ids.clone());
+                }
             }
         }
     }
 
     let sites: Vec<(i64, String)> = sqlx::query_as("SELECT ID, Domain FROM WebSiteModels")
         .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        .await?;
     let ids = if sites.is_empty() {
         Vec::new()
     } else {
         let domains: Vec<&str> = sites.iter().map(|(_, d)| d.as_str()).collect();
-        let excluded_domains = config_service.get_excluded_domains(&domains).await;
+        let excluded_domains = config_service.get_excluded_domains(&domains).await?;
         let excluded_set: std::collections::HashSet<String> = excluded_domains.into_iter().collect();
         let mut ids: Vec<i64> = sites
             .into_iter()
@@ -105,35 +117,38 @@ async fn get_excluded_site_ids(
         ids
     };
 
-    if let Ok(mut cached) = cache.write() {
-        *cached = Some((ids.clone(), std::time::Instant::now()));
+    #[cfg(not(test))]
+    {
+        if let Ok(mut cached) = cache.write() {
+            *cached = Some((ids.clone(), std::time::Instant::now()));
+        }
     }
-    ids
+    Ok(ids)
 }
 
 pub struct WebDataService;
 
 impl WebDataService {
-    pub async fn add_url_browse_time(conn: &mut SqliteConnection, req: AddUrlBrowseTimeRequest) -> Result<(i64, i64), AppError> {
+    pub async fn add_url_browse_time(conn: &mut SqliteConnection, req: AddUrlBrowseTimeRequest) -> Result<(i64, i64, bool), AppError> {
         if req.url.is_empty() {
             debug!("add_url_browse_time: empty url");
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         if req.duration <= 0 {
             debug!("add_url_browse_time: skip zero or negative duration");
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         if is_browser_internal_page(&req.url, req.title.as_deref()) {
             debug!("add_url_browse_time: skip browser internal page url={}", req.url);
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
             debug!("add_url_browse_time: skip non-http url={}", req.url);
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         if extract_domain(&req.url).is_empty() {
             debug!("add_url_browse_time: skip url with empty host url={}", req.url);
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         debug!("add_url_browse_time: url={} duration={}", req.url, req.duration);
 
@@ -141,12 +156,12 @@ impl WebDataService {
         if let Some(dt) = req.date_time {
             if dt.year() < constants::MIN_VALID_YEAR {
                 debug!("add_url_browse_time: skip invalid timestamp year={}", dt.year());
-                return Ok((0, 0));
+                return Ok((0, 0, false));
             }
             let now_utc = Utc::now();
             if dt > now_utc + Duration::minutes(constants::FUTURE_TIMESTAMP_TOLERANCE_MINUTES) {
                 warn!("add_url_browse_time: future timestamp {} (> now + 5min), rejecting", dt);
-                return Ok((0, 0));
+                return Ok((0, 0, false));
             }
         }
 
@@ -160,6 +175,7 @@ impl WebDataService {
         }
 
         let mut loop_count = 0;
+        let mut created_site = false;
         let (result_site_id, result_url_id) = loop {
             loop_count += 1;
             if loop_count > constants::MAX_ADD_URL_ITERATIONS {
@@ -205,6 +221,7 @@ impl WebDataService {
                 } else {
                     let matched_category_id = match_url_for_new_site(&domain).await;
                     let category_id = matched_category_id.unwrap_or(get_system_category_id_cached().await);
+                    created_site = true;
                     sqlx::query("INSERT INTO WebSiteModels (Title, Domain, CategoryID) VALUES (?, ?, ?)")
                         .bind(&site_title).bind(&domain).bind(category_id).execute(&mut *conn).await?.last_insert_rowid()
                 }
@@ -258,7 +275,7 @@ impl WebDataService {
             break (site_id, url_id);
         };
 
-        Ok((result_site_id, result_url_id))
+        Ok((result_site_id, result_url_id, created_site))
     }
 
     pub async fn get_web_sites(pool: &SqlitePool, category_id: Option<i64>, config_service: &ConfigService) -> Result<Vec<WebSiteModel>, AppError> {
@@ -286,7 +303,7 @@ impl WebDataService {
                 .await?
         };
         let domains: Vec<&str> = rows.iter().filter_map(|r| r.site_domain.as_deref()).collect();
-        let excluded = config_service.get_excluded_domains(&domains).await;
+        let excluded = config_service.get_excluded_domains(&domains).await?;
         let excluded_set: std::collections::HashSet<String> = excluded.into_iter().collect();
         Ok(rows
             .into_iter()
@@ -522,7 +539,7 @@ impl WebDataService {
         let sites: Vec<WebSiteJoinCols> = sqlx::query_as(&sql)
             .bind(category_id).fetch_all(pool).await?;
         let domains: Vec<&str> = sites.iter().filter_map(|r| r.site_domain.as_deref()).collect();
-        let excluded = config_service.get_excluded_domains(&domains).await;
+        let excluded = config_service.get_excluded_domains(&domains).await?;
         let excluded_set: std::collections::HashSet<String> = excluded.into_iter().collect();
         Ok(sites
             .into_iter()
@@ -543,13 +560,12 @@ impl WebDataService {
             .execute(&mut *conn)
             .await?;
         } else if let (Some(start), Some(end)) = (start, end) {
-            let end_dt = NaiveDateTime::new(
-                end,
-                chrono::NaiveTime::from_hms_opt(23, 59, 59).unwrap(),
+            let tz = parse_timezone(tz_id);
+            let (utc_start, utc_end) = (
+                tz_date_to_utc_range(start, &tz).0,
+                tz_date_to_utc_range(end, &tz).1,
             );
-            let utc_start = tz_naive_to_utc(NaiveDateTime::new(start, chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()), &parse_timezone(tz_id));
-            let utc_end = tz_naive_to_utc(end_dt, &parse_timezone(tz_id));
-            sqlx::query("DELETE FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime <= ?")
+            sqlx::query("DELETE FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime < ?")
                 .bind(utc_start).bind(utc_end).execute(&mut *conn).await?;
 
             // 重算所有 WebSite 的 Duration，避免按日期范围清除后总计虚高
@@ -565,7 +581,8 @@ impl WebDataService {
     pub async fn get_date_range_web_site_list(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, take: i64, skip: i64, is_time: bool, tz_id: &str, config_service: &ConfigService) -> Result<Vec<WebSiteModel>, AppError> {
         debug!("get_date_range_web_site_list: start={} end={} take={} skip={} is_time={}", start, end, take, skip, is_time);
         // 半开区间 小时跨到下一整点 天跨到次日 0 点 回拨小时不漏
-        let (start, end) = if is_time {
+        let tz = parse_timezone(tz_id);
+        let (utc_start, utc_end) = if is_time {
             let hour_start = NaiveDateTime::new(
                 start.date(),
                 chrono::NaiveTime::from_hms_opt(start.hour(), 0, 0).unwrap(),
@@ -574,21 +591,16 @@ impl WebDataService {
                 end.date(),
                 chrono::NaiveTime::from_hms_opt(end.hour(), 0, 0).unwrap(),
             ) + Duration::hours(1);
-            (hour_start, hour_end)
+            (
+                tz_naive_to_utc(hour_start, &tz),
+                tz_naive_to_utc(hour_end, &tz),
+            )
         } else {
             (
-                NaiveDateTime::new(
-                    start.date(),
-                    chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
-                ),
-                NaiveDateTime::new(
-                    end.date().succ_opt().unwrap(),
-                    chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
-                ),
+                tz_date_to_utc_range(start.date(), &tz).0,
+                tz_date_to_utc_range(end.date(), &tz).1,
             )
         };
-        let utc_start = tz_naive_to_utc(start, &parse_timezone(tz_id));
-        let utc_end = tz_naive_to_utc(end, &parse_timezone(tz_id));
 
         // site_duration 由 SUM 提供（共享片段不含 s.Duration，无重名列）
         let sql = format!(
@@ -610,7 +622,7 @@ impl WebDataService {
             .collect();
 
         let domains: Vec<&str> = result.iter().filter_map(|r| r.domain.as_deref()).collect();
-        let excluded = config_service.get_excluded_domains(&domains).await;
+        let excluded = config_service.get_excluded_domains(&domains).await?;
         let excluded_set: std::collections::HashSet<String> = excluded.into_iter().collect();
         let mut result: Vec<_> = result.into_iter()
             .filter(|r| r.domain.as_ref().map_or(true, |d| !excluded_set.contains(d)))
@@ -636,18 +648,20 @@ impl WebDataService {
 
     pub async fn get_categories_statistics(pool: &SqlitePool, start: NaiveDate, end: NaiveDate, tz_id: &str, config_service: &ConfigService) -> Result<Vec<InfrastructureDataModel>, AppError> {
         debug!("get_categories_statistics: start={} end={}", start, end);
-        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await;
+        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
 
         let tz = parse_timezone(tz_id);
-        let utc_start = tz_day_start(start, &tz);
-        let utc_end = tz_day_end(end, &tz);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start, &tz).0,
+            tz_date_to_utc_range(end, &tz).1,
+        );
         let site_clause = excluded_clause("wbl.SiteId", &excluded_site_ids);
 
         let sql = format!(
             r#"SELECT wsc.ID, wsc.Name, SUM(wbl.Duration) as total FROM WebBrowseLogModels wbl
             JOIN WebSiteModels ws ON wbl.SiteId = ws.ID
             JOIN WebSiteCategoryModels wsc ON ws.CategoryID = wsc.ID
-            WHERE wbl.LogTime >= ? AND wbl.LogTime <= ?{site_clause}
+            WHERE wbl.LogTime >= ? AND wbl.LogTime < ?{site_clause}
             GROUP BY wsc.ID, wsc.Name"#
         );
         let data: Vec<(i64, String, i64)> = bind_excluded!(
@@ -662,7 +676,7 @@ impl WebDataService {
         let sql = format!(
             r#"SELECT ws.CategoryID, SUM(wbl.Duration) as total FROM WebBrowseLogModels wbl
             JOIN WebSiteModels ws ON wbl.SiteId = ws.ID
-            WHERE ws.CategoryID = 0 AND wbl.LogTime >= ? AND wbl.LogTime <= ?{site_clause}
+            WHERE ws.CategoryID = 0 AND wbl.LogTime >= ? AND wbl.LogTime < ?{site_clause}
             GROUP BY ws.CategoryID"#
         );
         let no_category: Vec<(i64, i64)> = bind_excluded!(
@@ -685,13 +699,15 @@ impl WebDataService {
 
     pub async fn get_browse_data_statistics(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, site_id: i64, tz_id: &str, config_service: &ConfigService) -> Result<Vec<InfrastructureDataModel>, AppError> {
         debug!("get_browse_data_statistics: start={} end={} site_id={}", start, end, site_id);
-        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await;
+        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
 
         let tz = parse_timezone(tz_id);
-        let utc_start = tz_day_start(start.date(), &tz);
-        let utc_end = tz_day_end(end.date(), &tz);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start.date(), &tz).0,
+            tz_date_to_utc_range(end.date(), &tz).1,
+        );
 
-        let mut q = String::from("SELECT LogTime, SUM(Duration) as total FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime <= ?");
+        let mut q = String::from("SELECT LogTime, SUM(Duration) as total FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime < ?");
         if site_id > 0 { q.push_str(" AND SiteId = ?"); }
         q.push_str(&excluded_clause("SiteId", &excluded_site_ids));
         q.push_str(" GROUP BY LogTime");
@@ -752,17 +768,19 @@ impl WebDataService {
 
     pub async fn get_browse_data_by_category_statistics(pool: &SqlitePool, start: NaiveDate, end: NaiveDate, tz_id: &str, config_service: &ConfigService) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_browse_data_by_category_statistics: start={} end={}", start, end);
-        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await;
+        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
 
         let tz = parse_timezone(tz_id);
-        let utc_start = tz_day_start(start, &tz);
-        let utc_end = tz_day_end(end, &tz);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start, &tz).0,
+            tz_date_to_utc_range(end, &tz).1,
+        );
         let site_clause = excluded_clause("wbl.SiteId", &excluded_site_ids);
 
         let sql = format!(
             r#"SELECT COALESCE(ws.CategoryID, 0) as cat_id, wbl.LogTime, SUM(wbl.Duration) as total FROM WebBrowseLogModels wbl
             LEFT JOIN WebSiteModels ws ON wbl.SiteId = ws.ID
-            WHERE wbl.LogTime >= ? AND wbl.LogTime <= ?{site_clause}
+            WHERE wbl.LogTime >= ? AND wbl.LogTime < ?{site_clause}
             GROUP BY cat_id, wbl.LogTime"#
         );
         let data: Vec<(i64, DateTime<Utc>, i64)> = bind_excluded!(
@@ -847,73 +865,99 @@ impl WebDataService {
         Ok(result)
     }
 
-    pub async fn get_browse_duration_total(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, tz_id: &str, config_service: &ConfigService) -> Result<i64, AppError> {
-        debug!("get_browse_duration_total: start={} end={}", start, end);
-        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await;
-
+    async fn browse_total_scope(
+        pool: &SqlitePool,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        tz_id: &str,
+        config_service: &ConfigService,
+    ) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, Vec<i64>), AppError> {
+        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
         let tz = parse_timezone(tz_id);
-        let utc_start = tz_day_start(start.date(), &tz);
-        let utc_end = tz_day_end(end.date(), &tz);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start.date(), &tz).0,
+            tz_date_to_utc_range(end.date(), &tz).1,
+        );
+        Ok((utc_start, utc_end, excluded_site_ids))
+    }
 
+    async fn get_browse_total_scalar(
+        pool: &SqlitePool,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        tz_id: &str,
+        config_service: &ConfigService,
+        expression: &str,
+    ) -> Result<i64, AppError> {
+        let (utc_start, utc_end, excluded_site_ids) =
+            Self::browse_total_scope(pool, start, end, tz_id, config_service).await?;
         let sql = format!(
-            "SELECT SUM(Duration) FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime <= ?{}",
+            "SELECT {expression} FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime < ?{}",
             excluded_clause("SiteId", &excluded_site_ids)
         );
-        let total: Option<i64> = bind_excluded!(
+        let value: i64 = bind_excluded!(
             sqlx::query_scalar::<_, i64>(&sql)
                 .bind(utc_start)
                 .bind(utc_end),
             &excluded_site_ids
         )
-        .fetch_optional(pool)
-        .await?;
-        Ok(total.unwrap_or(0))
-    }
-
-    pub async fn get_browse_sites_total(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, tz_id: &str, config_service: &ConfigService) -> Result<i64, AppError> {
-        debug!("get_browse_sites_total: start={} end={}", start, end);
-        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await;
-
-        let tz = parse_timezone(tz_id);
-        let utc_start = tz_day_start(start.date(), &tz);
-        let utc_end = tz_day_end(end.date(), &tz);
-
-        let sql = format!(
-            "SELECT COUNT(DISTINCT SiteId) FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime <= ?{}",
-            excluded_clause("SiteId", &excluded_site_ids)
-        );
-        let count: (i64,) = bind_excluded!(
-            sqlx::query_as::<_, (i64,)>(&sql)
-                .bind(utc_start)
-                .bind(utc_end),
-            &excluded_site_ids
-        )
         .fetch_one(pool)
         .await?;
-        Ok(count.0)
+        Ok(value)
     }
 
-    pub async fn get_browse_pages_total(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, tz_id: &str, config_service: &ConfigService) -> Result<i64, AppError> {
-        debug!("get_browse_pages_total: start={} end={}", start, end);
-        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await;
-
-        let tz = parse_timezone(tz_id);
-        let utc_start = tz_day_start(start.date(), &tz);
-        let utc_end = tz_day_end(end.date(), &tz);
-
-        let sql = format!(
-            "SELECT COUNT(DISTINCT UrlId) FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime <= ?{}",
-            excluded_clause("SiteId", &excluded_site_ids)
-        );
-        let count: (i64,) = bind_excluded!(
-            sqlx::query_as::<_, (i64,)>(&sql)
-                .bind(utc_start)
-                .bind(utc_end),
-            &excluded_site_ids
+    pub async fn get_browse_duration_total(
+        pool: &SqlitePool,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        tz_id: &str,
+        config_service: &ConfigService,
+    ) -> Result<i64, AppError> {
+        Self::get_browse_total_scalar(
+            pool,
+            start,
+            end,
+            tz_id,
+            config_service,
+            "COALESCE(SUM(Duration), 0)",
         )
-        .fetch_one(pool)
-        .await?;
-        Ok(count.0)
+        .await
+    }
+
+    pub async fn get_browse_sites_total(
+        pool: &SqlitePool,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        tz_id: &str,
+        config_service: &ConfigService,
+    ) -> Result<i64, AppError> {
+        Self::get_browse_total_scalar(
+            pool,
+            start,
+            end,
+            tz_id,
+            config_service,
+            "COUNT(DISTINCT SiteId)",
+        )
+        .await
+    }
+
+    pub async fn get_browse_pages_total(
+        pool: &SqlitePool,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        tz_id: &str,
+        config_service: &ConfigService,
+    ) -> Result<i64, AppError> {
+        Self::get_browse_total_scalar(
+            pool,
+            start,
+            end,
+            tz_id,
+            config_service,
+            "COUNT(DISTINCT UrlId)",
+        )
+        .await
     }
 
     pub async fn get_browse_totals(
@@ -923,14 +967,11 @@ impl WebDataService {
         tz_id: &str,
         config_service: &ConfigService,
     ) -> Result<(i64, i64, i64), AppError> {
-        let excluded_site_ids = get_excluded_site_ids(pool, config_service).await;
-
-        let tz = parse_timezone(tz_id);
-        let utc_start = tz_day_start(start.date(), &tz);
-        let utc_end = tz_day_end(end.date(), &tz);
+        let (utc_start, utc_end, excluded_site_ids) =
+            Self::browse_total_scope(pool, start, end, tz_id, config_service).await?;
 
         let sql = format!(
-            "SELECT COALESCE(SUM(Duration), 0), COUNT(DISTINCT SiteId), COUNT(DISTINCT UrlId) FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime <= ?{}",
+            "SELECT COALESCE(SUM(Duration), 0), COUNT(DISTINCT SiteId), COUNT(DISTINCT UrlId) FROM WebBrowseLogModels WHERE LogTime >= ? AND LogTime < ?{}",
             excluded_clause("SiteId", &excluded_site_ids)
         );
         let row: (i64, i64, i64) = bind_excluded!(
@@ -947,10 +988,11 @@ impl WebDataService {
     #[allow(non_snake_case)]
     pub async fn get_browse_log_list(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, site_id: i64, tz_id: &str, config_service: &ConfigService) -> Result<Vec<WebBrowseLogModel>, AppError> {
         debug!("get_browse_log_list: start={} end={} site_id={}", start, end, site_id);
-        let start_date = NaiveDateTime::new(start.date(), chrono::NaiveTime::from_hms_opt(0,0,0).unwrap());
-        let end_date = NaiveDateTime::new(end.date(), chrono::NaiveTime::from_hms_opt(23,59,59).unwrap());
-        let utc_start = tz_naive_to_utc(start_date, &parse_timezone(tz_id));
-        let utc_end = tz_naive_to_utc(end_date, &parse_timezone(tz_id));
+        let tz = parse_timezone(tz_id);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start.date(), &tz).0,
+            tz_date_to_utc_range(end.date(), &tz).1,
+        );
 
         let mut query = String::from(
             r#"SELECT wbl.ID, wbl.UrlId, wbl.LogTime, wbl.Duration, wbl.SiteId,
@@ -962,7 +1004,7 @@ impl WebDataService {
             JOIN WebUrlModels wu ON wbl.UrlId = wu.ID
             JOIN WebSiteModels ws ON wbl.SiteId = ws.ID
             LEFT JOIN WebSiteCategoryModels wsc ON ws.CategoryID = wsc.ID
-            WHERE wbl.LogTime >= ? AND wbl.LogTime <= ?"#
+            WHERE wbl.LogTime >= ? AND wbl.LogTime < ?"#
         );
         if site_id > 0 {
             query.push_str(" AND wbl.SiteId = ?");
@@ -1002,7 +1044,7 @@ impl WebDataService {
         let rows = sql_query.fetch_all(pool).await?;
 
         let domains: Vec<&str> = rows.iter().map(|r| r.Domain.as_str()).collect();
-        let excluded = config_service.get_excluded_domains(&domains).await;
+        let excluded = config_service.get_excluded_domains(&domains).await?;
         let excluded_set: std::collections::HashSet<String> = excluded.into_iter().collect();
 
         let mut result = Vec::new();
@@ -1048,17 +1090,18 @@ impl WebDataService {
 
     pub async fn get_web_site_log_list(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, tz_id: &str, config_service: &ConfigService) -> Result<Vec<WebSiteModel>, AppError> {
         debug!("get_web_site_log_list: start={} end={}", start, end);
-        let start_date = NaiveDateTime::new(start.date(), chrono::NaiveTime::from_hms_opt(0,0,0).unwrap());
-        let end_date = NaiveDateTime::new(end.date(), chrono::NaiveTime::from_hms_opt(23,59,59).unwrap());
-        let utc_start = tz_naive_to_utc(start_date, &parse_timezone(tz_id));
-        let utc_end = tz_naive_to_utc(end_date, &parse_timezone(tz_id));
+        let tz = parse_timezone(tz_id);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start.date(), &tz).0,
+            tz_date_to_utc_range(end.date(), &tz).1,
+        );
         // site_duration 由 SUM 提供（共享片段不含 s.Duration，无重名列）
         let sql = format!(
             r#"SELECT {cols}, SUM(wbl.Duration) AS site_duration
             FROM WebBrowseLogModels wbl
             LEFT JOIN WebSiteModels s ON wbl.SiteId = s.ID
             LEFT JOIN WebSiteCategoryModels c ON s.CategoryID = c.ID
-            WHERE wbl.LogTime >= ? AND wbl.LogTime <= ?
+            WHERE wbl.LogTime >= ? AND wbl.LogTime < ?
             GROUP BY wbl.SiteId"#,
             cols = WEB_SITE_JOIN_COLS_SQL
         );
@@ -1066,7 +1109,7 @@ impl WebDataService {
             .bind(utc_start).bind(utc_end).fetch_all(pool).await?;
 
         let domains: Vec<&str> = rows.iter().filter_map(|r| r.site_domain.as_deref()).collect();
-        let excluded = config_service.get_excluded_domains(&domains).await;
+        let excluded = config_service.get_excluded_domains(&domains).await?;
         let excluded_set: std::collections::HashSet<String> = excluded.into_iter().collect();
 
         Ok(rows
@@ -1083,8 +1126,11 @@ impl WebDataService {
         if days > MAX_EXPORT_DAYS {
             return Err(AppError::Business(format!("导出范围不能超过 {} 天", MAX_EXPORT_DAYS)));
         }
-        let utc_start = tz_naive_to_utc(start, &parse_timezone(tz_id));
-        let utc_end = tz_naive_to_utc(end, &parse_timezone(tz_id));
+        let tz = parse_timezone(tz_id);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start.date(), &tz).0,
+            tz_date_to_utc_range(end.date(), &tz).1,
+        );
 
         #[derive(sqlx::FromRow)]
         struct ExportLogRow {
@@ -1115,7 +1161,7 @@ impl WebDataService {
             JOIN WebUrlModels wu ON wbl.UrlId = wu.ID
             JOIN WebSiteModels ws ON wbl.SiteId = ws.ID
             LEFT JOIN WebSiteCategoryModels wsc ON ws.CategoryID = wsc.ID
-            WHERE wbl.LogTime >= ? AND wbl.LogTime <= ?
+            WHERE wbl.LogTime >= ? AND wbl.LogTime < ?
             ORDER BY wbl.LogTime DESC
             "#
         )
@@ -1125,7 +1171,7 @@ impl WebDataService {
         .await?;
 
         let domains: Vec<&str> = rows.iter().map(|r| r.domain.as_str()).collect();
-        let excluded = config_service.get_excluded_domains(&domains).await;
+        let excluded = config_service.get_excluded_domains(&domains).await?;
         let excluded_set: std::collections::HashSet<String> = excluded.into_iter().collect();
 
         let mut logs = Vec::new();
@@ -1293,7 +1339,14 @@ impl WebDataService {
 
 }
 
-pub(crate) async fn save_icon(icon_url: &str, favicons_dir: &Path, site_id: i64, url_id: i64, writer: &WriteHandle) -> Result<(), AppError> {
+pub(crate) async fn save_icon(
+    icon_url: &str,
+    favicons_dir: &Path,
+    site_id: i64,
+    url_id: i64,
+    writer: &WriteHandle,
+    read_pool: &SqlitePool,
+) -> Result<(), AppError> {
     if icon_url.starts_with("data:") {
         return Ok(());
     }
@@ -1313,9 +1366,25 @@ pub(crate) async fn save_icon(icon_url: &str, favicons_dir: &Path, site_id: i64,
     let mut filepath = favicons_dir.join(&filename);
 
     let png_filepath = favicons_dir.join(format!("site_{}.png", site_id));
-    if tokio::fs::try_exists(&filepath).await.unwrap_or(false)
-        || tokio::fs::try_exists(&png_filepath).await.unwrap_or(false)
-    {
+    let has_filepath = tokio::fs::try_exists(&filepath).await.unwrap_or(false);
+    let has_png = tokio::fs::try_exists(&png_filepath).await.unwrap_or(false);
+    if has_filepath || has_png {
+        // 文件已在但 DB 写入可能曾失败：补写 IconFile，避免永久缺失图标记录
+        let recorded: Option<Option<String>> =
+            sqlx::query_scalar("SELECT IconFile FROM WebSiteModels WHERE ID = ?")
+                .bind(site_id)
+                .fetch_optional(read_pool)
+                .await
+                .ok();
+        let recorded = recorded.flatten().is_some_and(|v| !v.is_empty());
+        if !recorded {
+            let existing_relative = if has_filepath {
+                relative_path.clone()
+            } else {
+                format!("WebFavicons/site_{}.png", site_id)
+            };
+            writer.update_icon(site_id, url_id, existing_relative).await?;
+        }
         tracing::debug!("Icon already exists for site {}, skipping download", site_id);
         return Ok(());
     }

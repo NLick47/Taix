@@ -61,9 +61,10 @@ pub async fn init_db(db_path: &str, tz_id: &str) -> anyhow::Result<SqlitePool> {
         .map_err(|e| anyhow::anyhow!("Database migration failed for {}: {:#}", db_path, e))?;
     pool.close().await;
 
+    // WAL + NORMAL 在断电时会回滚最近已提交事务；统计库优先保证不丢数据。
     let opts = SqliteConnectOptions::from_str(&format!("sqlite:{}", db_path))?
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal);
+        .synchronous(SqliteSynchronous::Full);
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
         .connect_with(opts)

@@ -77,16 +77,6 @@ pub fn tz_date_to_utc_range(date: NaiveDate, tz: &Tz) -> (DateTime<Utc>, DateTim
     )
 }
 
-/// 指定时区本地日期的 0 点（UTC）
-pub fn tz_day_start(date: NaiveDate, tz: &Tz) -> DateTime<Utc> {
-    resolve_local(tz, date.and_hms_opt(0, 0, 0).unwrap()).with_timezone(&Utc)
-}
-
-/// 指定时区本地日期的 23:59:59（UTC）；旧统计查询使用的闭区间右端点
-pub fn tz_day_end(date: NaiveDate, tz: &Tz) -> DateTime<Utc> {
-    resolve_local(tz, date.and_hms_opt(23, 59, 59).unwrap()).with_timezone(&Utc)
-}
-
 /// 构造「排除 ID 集合」的 SQL 片段：空集合返回空串，否则 ` AND <col> NOT IN (?,?,...)`。
 /// 与 `bind_excluded!` 配对使用，消除逐处手写的占位符拼接与绑定循环。
 pub fn excluded_clause(column: &str, ids: &[i64]) -> String {

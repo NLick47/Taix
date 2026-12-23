@@ -394,6 +394,14 @@ impl I18n {
         }
     }
 
+    pub fn err_cleanup_install_dirs(self, detail: &str) -> String {
+        if self.zh() {
+            format!("清理插件或界面文件失败: {detail}\n请关闭占用程序后重试")
+        } else {
+            format!("Failed to remove plugin or web UI files: {detail}\nPlease close programs using them and retry")
+        }
+    }
+
     pub fn err_missing_file(self, file: &str) -> String {
         if self.zh() {
             format!("缺少核心文件: {file}")
@@ -472,6 +480,7 @@ mod tests {
             assert!(!i.action_label(Action::Install).is_empty());
             assert!(!i.progress_title(Action::Update).is_empty());
             assert!(!i.complete_title(Action::Uninstall).is_empty());
+            assert!(i.err_cleanup_install_dirs("locked").contains("locked"));
             assert!(i.complete_install("C:\\Taix").contains("C:\\Taix"));
             assert!(i.status_installed("C:\\Taix").contains("C:\\Taix"));
         }

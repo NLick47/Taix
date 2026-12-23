@@ -33,8 +33,8 @@ struct ContinuousState {
     last_seen: i64,
 }
 
-pub fn load_continuous(path: &Path) -> Option<(i64, i64)> {
-    let text = std::fs::read_to_string(path).ok()?;
+pub async fn load_continuous(path: &Path) -> Option<(i64, i64)> {
+    let text = tokio::fs::read_to_string(path).await.ok()?;
     let st: ContinuousState = serde_json::from_str(&text).ok()?;
     let now = now_epoch();
     if st.since < 0
@@ -48,25 +48,23 @@ pub fn load_continuous(path: &Path) -> Option<(i64, i64)> {
 }
 
 /// 先写临时文件再 rename，崩溃时不会留下半截 JSON
-fn save_continuous(path: &Path, since: i64, last_seen: i64) -> std::io::Result<()> {
+async fn save_continuous(path: &Path, since: i64, last_seen: i64) -> std::io::Result<()> {
     let body = serde_json::to_vec(&ContinuousState { since, last_seen })
         .map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)
+    tokio::fs::write(&tmp, body).await?;
+    tokio::fs::rename(&tmp, path).await
 }
 
-pub fn persist(state: &PluginState) {
+pub async fn persist(state: &PluginState) {
+    // 先拿到写锁再采样，避免并发 persist 时旧快照后写覆盖新快照
+    let mut saved = state.continuous_saved.lock().await;
     let since = state.continuous_since.load(Ordering::Relaxed);
     let last_seen = state.last_current_at.load(Ordering::Relaxed);
-    let mut saved = state
-        .continuous_saved
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     if *saved == Some((since, last_seen)) {
         return;
     }
-    match save_continuous(&state.continuous_path, since, last_seen) {
+    match save_continuous(&state.continuous_path, since, last_seen).await {
         Ok(()) => *saved = Some((since, last_seen)),
         Err(e) => tracing::warn!(
             target: "taix_server::plugins",
@@ -108,7 +106,7 @@ fn today_start_epoch() -> i64 {
 
 /// 该进程今日的**已结算**时长；跨 0 点的会话只计与今天的重叠部分
 pub async fn today_seconds(pool: &SqlitePool, process: &str, day_start_epoch: i64) -> i64 {
-    sqlx::query_scalar::<_, i64>(
+    match sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(SUM(MAX(0, (CAST(strftime('%s', StartDateTime) AS INTEGER) + Duration) \
          - MAX(CAST(strftime('%s', StartDateTime) AS INTEGER), ?2))), 0) \
          FROM AppDurationRequests \
@@ -118,7 +116,18 @@ pub async fn today_seconds(pool: &SqlitePool, process: &str, day_start_epoch: i6
     .bind(day_start_epoch)
     .fetch_one(pool)
     .await
-    .unwrap_or(0)
+    {
+        Ok(seconds) => seconds,
+        Err(error) => {
+            tracing::warn!(
+                target: "taix_server::plugins",
+                "today_seconds query failed for '{}': {}",
+                process,
+                error
+            );
+            0
+        }
+    }
 }
 
 pub async fn snapshot(state: &PluginState, pool: &SqlitePool) -> Value {
@@ -169,7 +178,7 @@ pub async fn update_and_broadcast(state: &PluginState, pool: &SqlitePool, app: V
     }
     state.last_current_at.store(now, Ordering::Relaxed);
     if restarted {
-        persist(state);
+        persist(state).await;
     }
     *state.current_app.write().await = Some(app);
     if state.tx.receiver_count() == 0 {
@@ -192,7 +201,7 @@ pub async fn set_sleep(state: &PluginState, pool: &SqlitePool, sleeping: bool) {
         // 睡前快照已经结算，清掉，等下一拍 current 再填
         *state.current_app.write().await = None;
     }
-    persist(state);
+    persist(state).await;
     if state.tx.receiver_count() == 0 {
         return;
     }
@@ -270,7 +279,7 @@ pub async fn run_idle_watchdog(state: Arc<PluginState>, pool: SqlitePool) {
         tick.tick().await;
         let now = now_epoch();
         if now - last_persist >= PERSIST_INTERVAL_SECS {
-            persist(&state);
+            persist(&state).await;
             last_persist = now;
         }
         let last = state.last_current_at.load(Ordering::Relaxed);

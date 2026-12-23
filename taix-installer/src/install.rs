@@ -1,9 +1,7 @@
 use anyhow::{bail, Result};
 use std::path::PathBuf;
 
-use crate::platform::{
-    remove_install_location, save_install_location, Platform, PROCESSES, TASK_NAME,
-};
+use crate::platform::{remove_install_location, save_install_location, Platform, TASK_NAME};
 use crate::sfx;
 use crate::ui::cli;
 
@@ -25,24 +23,9 @@ pub fn run_install(
     };
 
     cli::show_step(1, 4, "检查运行中的进程...");
-    for proc_name in PROCESSES {
-        if <() as Platform>::is_process_running(proc_name) {
-            <() as Platform>::stop_process(proc_name)?;
-        }
-    }
-    #[cfg(target_os = "windows")]
-    crate::platform::windows::stop_plugin_processes();
-
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
-    for proc_name in PROCESSES {
-        let mut retries = 0;
-        while <() as Platform>::is_process_running(proc_name) && retries < 5 {
-            <() as Platform>::stop_process(proc_name)?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            retries += 1;
-        }
-    }
+    crate::platform::stop_running_processes().map_err(|proc_name| {
+        anyhow::anyhow!("无法停止进程: {}\n请手动关闭后重试", proc_name)
+    })?;
 
     cli::show_step(2, 4, "解压文件...");
     cli::show_extracting();
@@ -93,12 +76,9 @@ pub fn run_uninstall(install_dir: Option<PathBuf>, _silent: bool) -> Result<()> 
     }
 
     cli::show_step(1, 4, "停止运行中的进程...");
-    for proc_name in PROCESSES {
-        <() as Platform>::stop_process(proc_name)?;
-    }
-    #[cfg(target_os = "windows")]
-    crate::platform::windows::stop_plugin_processes();
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    crate::platform::stop_running_processes().map_err(|proc_name| {
+        anyhow::anyhow!("无法停止进程: {}\n请手动关闭后重试", proc_name)
+    })?;
 
     cli::show_step(2, 4, "删除快捷方式...");
     let start_menu_sc = <() as Platform>::start_menu_dir().join("Taix.lnk");
@@ -153,6 +133,7 @@ pub fn run_uninstall(install_dir: Option<PathBuf>, _silent: bool) -> Result<()> 
     if resources_dir.exists() {
         let _ = std::fs::remove_dir_all(&resources_dir);
     }
+    cleanup_install_dirs(&install_dir).map_err(|e| anyhow::anyhow!("{}", e))?;
 
     remove_install_location()?;
 
@@ -160,6 +141,24 @@ pub fn run_uninstall(install_dir: Option<PathBuf>, _silent: bool) -> Result<()> 
     println!("注意: 用户数据已保留");
     cli::wait_exit();
 
+    Ok(())
+}
+
+/// 清理随程序安装的插件与 webui 目录；用户数据（Data/ 等）保留。
+/// 删除失败向上返回明确原因，不能静默把“还留着旧插件”当成卸载成功。
+pub fn cleanup_install_dirs(install_dir: &std::path::Path) -> Result<(), String> {
+    for dir in ["plugins", "webui"] {
+        let path = install_dir.join(dir);
+        if path.exists() {
+            std::fs::remove_dir_all(&path)
+                .map_err(|e| format!("删除 {} 失败: {}", path.display(), e))?;
+        }
+    }
+    let marker = install_dir.join(".taix-installer-plugins");
+    if marker.exists() {
+        std::fs::remove_file(&marker)
+            .map_err(|e| format!("删除 {} 失败: {}", marker.display(), e))?;
+    }
     Ok(())
 }
 

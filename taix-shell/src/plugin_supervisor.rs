@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use taix_plugin_manifest::{log_once, resolve_entry, Installed};
+use taix_plugin_manifest::{log_once, resolve_entry, Installed, ScanFingerprint};
 
 use crate::constants;
 use crate::service_manager::{ServiceManager, SupervisedTarget};
@@ -12,15 +13,16 @@ struct RunningPlugin {
     shutdown: Shutdown,
     handle: std::thread::JoinHandle<()>,
     manifest_mtime: Option<std::time::SystemTime>,
+    entry_mtime: Option<std::time::SystemTime>,
 }
 
 pub struct PluginSupervisor {
     data_dir: PathBuf,
     plugins_dir: PathBuf,
     shutdown: Shutdown,
-    /// 全量扫描缓存：(扫描时的目录 mtime, 结果)。mtime 未变则每拍只做一次 stat，
-    /// 不再重复 read_dir + 解析全部清单。启用集与 entry 探测仍每拍刷新，启停响应不受影响
-    scan_cache: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Vec<Installed>)>>,
+    /// 全量扫描缓存：(扫描指纹, 结果)。目录与已发现 plugin.json 的 mtime 均未变时复用，
+    /// 不再重复 read_dir + 解析全部清单；就地修改 plugin.json 也会触发重扫。
+    scan_cache: std::sync::Mutex<Option<(ScanFingerprint, Arc<Vec<Installed>>)>>,
     registry_cache: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Option<u64>, HashMap<String, bool>)>>,
 }
 
@@ -64,32 +66,30 @@ impl PluginSupervisor {
         }
     }
 
-    /// mtime 门控的清单扫描：目录未变时复用上一拍结果（每次仅一次 stat）。
-    /// 清单文件的就地升级不改父目录 mtime，靠 reconcile 里逐插件的 json mtime
-    /// 停机检查兜底，新清单内容等下一次目录级变化或重启后生效
-    fn scan_cached(&self) -> Vec<Installed> {
+    /// 指纹门控的清单扫描：目录与所有子项的 plugin.json 元数据未变时复用上一拍结果。
+    /// 新增/删除插件目录、补写/修复/就地修改清单都会触发重扫。
+    fn scan_cached(&self) -> Arc<Vec<Installed>> {
         let mut cache = self.scan_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let last = match cache.as_ref() {
-            Some((mtime, _)) => *mtime,
-            None => None,
-        };
-        // mtime 先于扫描读取：扫描期间落进来的安装会留下更新的 mtime，下一拍兜住
-        if let Some((mtime, manifests)) =
+        // 借用缓存中的指纹做比较，避免每拍克隆整份指纹；扫描期间落进来的变化由下一拍兜住
+        let changed = {
+            let last = cache.as_ref().map(|(fingerprint, _)| fingerprint);
             taix_plugin_manifest::scan_if_changed(&self.plugins_dir, last)
-        {
-            *cache = Some((mtime, manifests));
+        };
+        if let Some((fingerprint, manifests)) = changed {
+            *cache = Some((fingerprint, Arc::new(manifests)));
         }
         cache
             .as_ref()
-            .map(|(_, manifests)| manifests.clone())
-            .unwrap_or_default()
+            .map(|(_, manifests)| Arc::clone(manifests))
+            .unwrap_or_else(|| Arc::new(Vec::new()))
     }
 
     fn desired(&self) -> HashMap<String, (Installed, PathBuf)> {
         let enabled = self.read_enabled();
         let mut out = HashMap::new();
 
-        for installed in self.scan_cached() {
+        let manifests = self.scan_cached();
+        for installed in manifests.iter() {
             if !enabled.get(&installed.manifest.id).copied().unwrap_or(false) {
                 continue;
             }
@@ -115,7 +115,7 @@ impl PluginSupervisor {
                 }
                 continue;
             };
-            out.insert(installed.manifest.id.clone(), (installed, entry_path));
+            out.insert(installed.manifest.id.clone(), (installed.clone(), entry_path));
         }
         out
     }
@@ -142,7 +142,10 @@ impl PluginSupervisor {
             .iter()
             .filter(|(id, r)| match desired.get(*id) {
                 None => true,
-                Some((installed, _)) => mtime_of(&installed.json_path) != r.manifest_mtime,
+                Some((installed, entry_path)) => {
+                    mtime_of(&installed.json_path) != r.manifest_mtime
+                        || mtime_of(entry_path) != r.entry_mtime
+                }
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -163,6 +166,7 @@ impl PluginSupervisor {
                 continue;
             }
             let manifest_mtime = mtime_of(&installed.json_path);
+            let entry_mtime = mtime_of(&entry_path);
             let exe_name = entry_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -200,6 +204,7 @@ impl PluginSupervisor {
                     shutdown: plugin_shutdown,
                     handle,
                     manifest_mtime,
+                    entry_mtime,
                 },
             );
         }
@@ -387,16 +392,22 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].manifest.name, "Demo");
 
-        // 清单就地编辑不改父目录 mtime：缓存复用，保持旧内容（停机检查由逐插件 mtime 兜底）
+        // 清单就地编辑不改父目录 mtime，但改变 plugin.json 自身 mtime：必须重扫
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(
             demo.join("plugin.json"),
             r#"{"id":"demo","name":"Demo2","version":"1.1.0","entry":"taix-plugin-demo"}"#,
         )
         .unwrap();
-        let cached = sup.scan_cached();
-        assert_eq!(cached[0].manifest.name, "Demo", "未变化应复用缓存");
+        let fresh = sup.scan_cached();
+        assert_eq!(fresh[0].manifest.name, "Demo2", "就地编辑清单应生效");
+        assert_eq!(fresh[0].manifest.version, "1.1.0");
 
-        // 下一次目录级变化（新增插件）触发重扫，就地编辑的内容随之生效
+        // 无变化时复用缓存
+        let cached = sup.scan_cached();
+        assert_eq!(cached[0].manifest.name, "Demo2");
+
+        // 新增插件目录仍触发重扫
         let other = dir.join("plugins").join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(
@@ -408,7 +419,7 @@ mod tests {
         assert_eq!(fresh.len(), 2);
         assert!(
             fresh.iter().any(|i| i.manifest.name == "Demo2"),
-            "重扫应读到就地编辑后的新清单"
+            "重扫应保留就地编辑后的清单"
         );
 
         std::fs::remove_dir_all(&dir).ok();

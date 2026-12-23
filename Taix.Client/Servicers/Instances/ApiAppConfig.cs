@@ -98,11 +98,22 @@ public class ApiAppConfig : IAppConfig
     {
         try
         {
-            return (await _httpClient.GetFromJsonAsync(
-                "api/config",
-                TaixApiJsonContext.Default.ApiResponseConfigModel))?.Data;
+            using var response = await _httpClient.GetAsync("api/config");
+            response.EnsureSuccessStatusCode();
+            var result = await response.Content.ReadFromJsonAsync(
+                TaixApiJsonContext.Default.ApiResponseConfigModel);
+            if (result == null)
+            {
+                Logger.Error("加载应用配置失败: 响应为空");
+                return null;
+            }
+            if (result.Code != 0)
+            {
+                Logger.Error($"加载应用配置失败: [{result.Code}] {result.Message}");
+                return null;
+            }
+            return result.Data;
         }
-
         catch (Exception ex)
         {
             Logger.Error($"加载应用配置失败: {ex.Message}", ex);
@@ -257,6 +268,14 @@ public class ApiAppConfig : IAppConfig
                 TaixApiJsonContext.Default.ConfigModel);
 
             response.EnsureSuccessStatusCode();
+            var result = await response.Content.ReadFromJsonAsync(
+                TaixApiJsonContext.Default.ApiResponse);
+            if (result == null || result.Code != 0)
+            {
+                var message = result?.Message ?? "服务器返回空响应";
+                Logger.Error($"保存配置到服务器失败: [{result?.Code ?? -1}] {message}");
+                throw new InvalidOperationException($"保存配置到服务器失败: {message}");
+            }
 
             // 服务器保存成功后，立即同步本地缓存和服务器快照
             // 顺序：先确保服务器成功，再写本地缓存。即使写缓存崩溃，下次启动后台刷新会纠正

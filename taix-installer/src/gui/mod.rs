@@ -6,7 +6,7 @@ use anyhow::Result;
 use windui::prelude::*;
 
 use crate::i18n::{Action, I18n};
-use crate::install::cleanup_legacy_dlls;
+use crate::install::{cleanup_install_dirs, cleanup_legacy_dlls};
 use crate::platform;
 use crate::platform::restore_backup;
 use crate::sfx;
@@ -801,31 +801,11 @@ fn run_install_with_progress(
     };
 
     progress(tx, 1, 4, i18n.step_check_process());
-    // 先停看门狗，避免进程被自动重启
-    <() as platform::Platform>::stop_scheduled_task(platform::TASK_NAME);
-
-    for proc_name in platform::PROCESSES {
-        if <() as platform::Platform>::is_process_running(proc_name) {
-            <() as platform::Platform>::stop_process(proc_name)?;
-        }
-    }
-    #[cfg(target_os = "windows")]
-    platform::windows::stop_plugin_processes();
-
-    thread::sleep(std::time::Duration::from_secs(2));
-    for proc_name in platform::PROCESSES {
-        let mut retries = 0;
-        while <() as platform::Platform>::is_process_running(proc_name) && retries < 5 {
-            <() as platform::Platform>::stop_process(proc_name)?;
-            thread::sleep(std::time::Duration::from_secs(1));
-            retries += 1;
-        }
-        if <() as platform::Platform>::is_process_running(proc_name) {
-            return Err(anyhow::anyhow!(
-                "{}",
-                i18n.err_cannot_stop_process(proc_name)
-            ));
-        }
+    if let Err(proc_name) = platform::stop_running_processes() {
+        return Err(anyhow::anyhow!(
+            "{}",
+            i18n.err_cannot_stop_process(&proc_name)
+        ));
     }
 
     progress(tx, 2, 4, i18n.step_extract());
@@ -875,30 +855,11 @@ fn run_update_with_progress(
     }
 
     progress(tx, 1, 5, i18n.step_stop_process());
-    // 先停看门狗，避免进程被自动重启
-    <() as platform::Platform>::stop_scheduled_task(platform::TASK_NAME);
-
-    for proc_name in platform::PROCESSES {
-        if <() as platform::Platform>::is_process_running(proc_name) {
-            <() as platform::Platform>::stop_process(proc_name)?;
-        }
-    }
-    #[cfg(target_os = "windows")]
-    platform::windows::stop_plugin_processes();
-    thread::sleep(std::time::Duration::from_secs(2));
-    for proc_name in platform::PROCESSES {
-        let mut retries = 0;
-        while <() as platform::Platform>::is_process_running(proc_name) && retries < 5 {
-            <() as platform::Platform>::stop_process(proc_name)?;
-            thread::sleep(std::time::Duration::from_secs(1));
-            retries += 1;
-        }
-        if <() as platform::Platform>::is_process_running(proc_name) {
-            return Err(anyhow::anyhow!(
-                "{}",
-                i18n.err_cannot_stop_process(proc_name)
-            ));
-        }
+    if let Err(proc_name) = platform::stop_running_processes() {
+        return Err(anyhow::anyhow!(
+            "{}",
+            i18n.err_cannot_stop_process(&proc_name)
+        ));
     }
 
     progress(tx, 2, 5, i18n.step_backup());
@@ -969,12 +930,12 @@ fn run_uninstall_with_progress(
     }
 
     progress(tx, 1, 4, i18n.step_stop_process());
-    for proc_name in platform::PROCESSES {
-        let _ = <() as platform::Platform>::stop_process(proc_name);
+    if let Err(proc_name) = platform::stop_running_processes() {
+        return Err(anyhow::anyhow!(
+            "{}",
+            i18n.err_cannot_stop_process(&proc_name)
+        ));
     }
-    #[cfg(target_os = "windows")]
-    platform::windows::stop_plugin_processes();
-    thread::sleep(std::time::Duration::from_secs(1));
 
     progress(tx, 2, 4, i18n.step_remove_shortcut());
     let start_menu_sc = <() as platform::Platform>::start_menu_dir().join("Taix.lnk");
@@ -1026,6 +987,12 @@ fn run_uninstall_with_progress(
     let resources_dir = install_dir.join("resources");
     if resources_dir.exists() {
         let _ = std::fs::remove_dir_all(&resources_dir);
+    }
+    if let Err(detail) = cleanup_install_dirs(&install_dir) {
+        return Err(anyhow::anyhow!(
+            "{}",
+            i18n.err_cleanup_install_dirs(&detail)
+        ));
     }
 
     platform::remove_install_location()?;

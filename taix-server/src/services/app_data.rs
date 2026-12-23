@@ -219,10 +219,18 @@ impl AppDataService {
             qb.build().execute(&mut *conn).await?;
         }
 
-        let mut apps = Vec::with_capacity(req.app_ids.len());
+        let mut fetched = Vec::new();
         for chunk in req.app_ids.chunks(CHUNK) {
-            apps.extend(Self::get_apps_by_ids(conn, chunk).await?);
+            fetched.extend(Self::get_apps_by_ids(conn, chunk).await?);
         }
+        // 保持与旧逐条更新一致的返回顺序（请求顺序），且不重复返回同一应用
+        let mut by_id: std::collections::HashMap<i64, AppModel> =
+            fetched.into_iter().map(|app| (app.id, app)).collect();
+        let apps = req
+            .app_ids
+            .iter()
+            .filter_map(|id| by_id.remove(id))
+            .collect();
         Ok(apps)
     }
 

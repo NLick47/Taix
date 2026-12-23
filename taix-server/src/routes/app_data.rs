@@ -1,17 +1,17 @@
 use axum::{
-    extract::{Extension, Path, State},
-    routing::{get},
+    extract::{Path, State},
+    routing::get,
     Json, Router,
 };
-use sqlx::SqlitePool;
+use std::sync::Arc;
 
-use crate::db_writer::WriteHandle;
 use crate::models::app::AppModel;
 use crate::models::request::{CreateAppRequest, UpdateAppRequest};
-use crate::response::ApiResponse;
+use crate::response::{ApiResult, ApiResponse};
 use crate::services::app_data::AppDataService;
+use crate::AppState;
 
-pub fn router() -> Router<SqlitePool> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/appdata", get(get_all_apps).post(create_app))
         .route("/api/appdata/:id", get(get_app).put(update_app))
@@ -19,84 +19,51 @@ pub fn router() -> Router<SqlitePool> {
         .route("/api/appdata/by-category/:categoryId", get(get_apps_by_category))
 }
 
-async fn get_all_apps(State(pool): State<SqlitePool>) -> Json<ApiResponse<Vec<AppModel>>> {
-    match AppDataService::get_all_apps(&pool).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+async fn get_all_apps(State(state): State<Arc<AppState>>) -> ApiResult<Vec<AppModel>> {
+    Ok(Json(ApiResponse::ok(
+        AppDataService::get_all_apps(&state.pool).await?,
+    )))
 }
 
 async fn get_app(
-    State(pool): State<SqlitePool>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
-) -> Json<ApiResponse<Option<AppModel>>> {
-    match AppDataService::get_app(&pool, id).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<Option<AppModel>> {
+    Ok(Json(ApiResponse::ok(
+        AppDataService::get_app(&state.pool, id).await?,
+    )))
 }
 
 async fn get_app_by_name(
-    State(pool): State<SqlitePool>,
+    State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-) -> Json<ApiResponse<Option<AppModel>>> {
-    match AppDataService::get_app_by_name(&pool, &name).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<Option<AppModel>> {
+    Ok(Json(ApiResponse::ok(
+        AppDataService::get_app_by_name(&state.pool, &name).await?,
+    )))
 }
 
 async fn create_app(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Json(req): Json<CreateAppRequest>,
-) -> Json<ApiResponse<AppModel>> {
-    match writer.create_app(req).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<AppModel> {
+    Ok(Json(ApiResponse::ok(state.writer.create_app(req).await?)))
 }
 
 async fn update_app(
-    Extension(writer): Extension<WriteHandle>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(req): Json<UpdateAppRequest>,
-) -> Json<ApiResponse<()>> {
-    match writer.update_app(id, req).await {
-        Ok(_) => Json(ApiResponse::ok_empty()),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<()> {
+    state.writer.update_app(id, req).await?;
+    Ok(Json(ApiResponse::ok_empty()))
 }
 
 async fn get_apps_by_category(
-    State(pool): State<SqlitePool>,
+    State(state): State<Arc<AppState>>,
     Path(category_id): Path<i64>,
-) -> Json<ApiResponse<Vec<AppModel>>> {
-    match AppDataService::get_apps_by_category(&pool, category_id).await {
-        Ok(data) => Json(ApiResponse::ok(data)),
-        Err(e) => Json(ApiResponse {
-            code: 500,
-            message: e.to_string(),
-            data: None,
-        }),
-    }
+) -> ApiResult<Vec<AppModel>> {
+    Ok(Json(ApiResponse::ok(
+        AppDataService::get_apps_by_category(&state.pool, category_id).await?,
+    )))
 }

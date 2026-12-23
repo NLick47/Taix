@@ -230,7 +230,6 @@ async fn start_server(data_dir: &Path, port: u16) -> anyhow::Result<ServerHandle
     let (tx, _rx2) = tokio::sync::broadcast::channel(64);
     let sentry_state = Arc::new(SentryState {
         writer: writer.clone(),
-        is_sleep: tokio::sync::RwLock::new(false),
         tx,
         web_favicons_dir: data_dir.join("WebFavicons"),
         semaphore: Arc::new(tokio::sync::Semaphore::new(8)),

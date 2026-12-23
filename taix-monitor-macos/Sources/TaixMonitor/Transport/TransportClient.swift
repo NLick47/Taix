@@ -105,12 +105,37 @@ actor TransportClient {
         wakeContinuation?.yield(())
     }
 
-    func stop() {
+    /// 有界发送剩余队列（正常退出时尽量把最终会话结算送出）
+    private func flushPendingOnStop() async {
+        for attempt in 1...2 {
+            guard let (batch, payload) = takeBatch() else { return }
+            let (ok, written) = sendOnce(payload)
+            if ok {
+                return
+            }
+            let complete = completeMessageCount(in: batch, written: written)
+            let remaining = complete > 0 ? Array(batch.dropFirst(complete)) : batch
+            if remaining.isEmpty {
+                return
+            }
+            prependPending(remaining)
+            if attempt < 2 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+    }
+
+    func stop() async {
         isStopped = true
         wakeContinuation?.finish()
         wakeContinuation = nil
-        sendTask?.cancel()
+        let task = sendTask
         sendTask = nil
+        task?.cancel()
+        _ = await task?.value
+        if !pending.isEmpty {
+            await flushPendingOnStop()
+        }
         pending.removeAll()
         disconnect()
     }
@@ -196,59 +221,123 @@ actor TransportClient {
         wakeContinuation?.yield(())
     }
 
-    private func takeBatch() -> Data? {
+    private func takeBatch() -> ([PendingMessage], Data)? {
         if pending.isEmpty {
             return nil
         }
-        let total = pending.reduce(0) { $0 + $1.payload.count }
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        let total = batch.reduce(0) { $0 + $1.payload.count }
         var payload = Data()
         payload.reserveCapacity(total)
-        for message in pending {
+        for message in batch {
             payload.append(message.payload)
         }
-        pending.removeAll(keepingCapacity: true)
         Logger.debug("Transport batch: \(payload.count) bytes")
+        return (batch, payload)
+    }
+
+    private func payloadOf(_ batch: [PendingMessage]) -> Data {
+        let total = batch.reduce(0) { $0 + $1.payload.count }
+        var payload = Data()
+        payload.reserveCapacity(total)
+        for message in batch {
+            payload.append(message.payload)
+        }
         return payload
+    }
+
+    /// 已写入前 written 字节时，完整写入的消息数量（每条形如一条换行结尾的 JSON）。
+    private func completeMessageCount(in batch: [PendingMessage], written: Int) -> Int {
+        var end = 0
+        var complete = 0
+        for message in batch {
+            end += message.payload.count
+            if written >= end {
+                complete += 1
+            } else {
+                break
+            }
+        }
+        return complete
+    }
+
+    private func prependPending(_ batch: [PendingMessage]) {
+        guard !batch.isEmpty else { return }
+        pending.insert(contentsOf: batch, at: 0)
+        if pending.count > maxPending {
+            let overflow = pending.count - maxPending
+            pending.removeFirst(overflow)
+            Logger.error("Transport pending overflow, dropped \(overflow) oldest restored message(s)")
+        }
     }
 
     private func pump() async {
         var backoffMs: UInt64 = 500
         while !isStopped && !Task.isCancelled {
-            guard let payload = takeBatch() else { return }
+            guard let (batch, initialPayload) = takeBatch() else { return }
+            var remainingBatch = batch
+            var remainingPayload = initialPayload
             var sent = false
             while !isStopped && !Task.isCancelled {
-                if sendOnce(payload) {
+                let (ok, written) = sendOnce(remainingPayload)
+                if ok {
                     sent = true
                     backoffMs = 500
                     break
+                }
+                // 只重发未完整写入的消息；已完整送达的前缀不再重复投递。
+                if written > 0 {
+                    let complete = completeMessageCount(in: remainingBatch, written: written)
+                    if complete > 0 {
+                        remainingBatch.removeFirst(complete)
+                        if remainingBatch.isEmpty {
+                            sent = true
+                            break
+                        }
+                        remainingPayload = payloadOf(remainingBatch)
+                    }
                 }
                 try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
                 backoffMs = min(backoffMs * 2, 10_000)
             }
             if !sent {
+                // 被取消/停止时把尚未完整发送的消息放回队首，由 stop 做有界 flush。
+                prependPending(remainingBatch)
                 return
             }
         }
     }
 
-    private func sendOnce(_ data: Data) -> Bool {
+    private struct PartialSendError: Error {
+        let error: TransportError
+        let written: Int
+    }
+
+    private func sendOnce(_ data: Data) -> (Bool, Int) {
         if fileDescriptor == nil {
             do {
                 try connect()
             } catch {
                 Logger.error("Transport connect failed: \(error)")
-                return false
+                return (false, 0)
             }
         }
 
         do {
             try sendRaw(data)
             Logger.debug("Transport sent \(data.count) bytes")
-            return true
+            return (true, data.count)
+        } catch let partial as PartialSendError {
+            Logger.error(
+                "Transport send failed after \(partial.written) bytes: \(partial.error)"
+            )
+            disconnect()
+            return (false, partial.written)
         } catch {
             Logger.error("Transport send failed: \(error)")
             disconnect()
-            return false
+            return (false, 0)
         }
     }
 
@@ -273,7 +362,7 @@ actor TransportClient {
             } else if written < 0 && errno == EINTR {
                 continue
             } else {
-                throw TransportError.writeFailed
+                throw PartialSendError(error: .writeFailed, written: offset)
             }
         }
     }
