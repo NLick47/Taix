@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use sqlx::SqlitePool;
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -10,34 +11,25 @@ use crate::models::request::UpdateAppDurationRequest;
 use crate::routes::web_sentry::SentryState;
 
 #[derive(Debug, Deserialize)]
-struct PipeAppMsg {
-    p: String,
-    d: i64,
-    a: i64,
-    #[serde(default)]
-    sid: String,
-    f: Option<String>,
-    i: Option<String>,
-    desc: Option<String>,
-}
-
-/// M4 心跳：p=进程名 / f=可执行路径 / i=图标 / s=会话开始 epoch 秒 / sid=会话 id
-/// f 解析时忽略；p 空 = 还没有前台应用
-#[derive(Debug, Deserialize)]
-struct PipeCurrentMsg {
-    #[serde(default)]
-    p: String,
-    #[serde(default)]
-    i: Option<String>,
+struct PipeIncoming<'a> {
+    #[serde(borrow)]
+    t: Cow<'a, str>,
+    #[serde(default, borrow)]
+    p: Cow<'a, str>,
+    #[serde(default, borrow)]
+    i: Option<Cow<'a, str>>,
     #[serde(default)]
     s: i64,
+    #[serde(default, borrow)]
+    sid: Cow<'a, str>,
     #[serde(default)]
-    sid: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct PipeMsg {
-    t: String,
+    d: i64,
+    #[serde(default)]
+    a: i64,
+    #[serde(default, borrow)]
+    f: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    desc: Option<Cow<'a, str>>,
 }
 
 /// TAIX_PIPE_PATH 可覆盖
@@ -205,8 +197,8 @@ where
 
         tracing::debug!("[Pipe] Received: {}", trimmed);
 
-        match serde_json::from_str::<PipeMsg>(trimmed) {
-            Ok(msg) => match msg.t.as_str() {
+        match serde_json::from_str::<PipeIncoming<'_>>(trimmed) {
+            Ok(msg) => match msg.t.as_ref() {
                 "sleep" => {
                     if let Err(e) = state.tx.send("sleep".to_string()) {
                         tracing::debug!("[Pipe] Broadcast sleep failed (no subscribers): {}", e);
@@ -222,93 +214,72 @@ where
                     tracing::info!("[Pipe] Broadcast wake");
                 }
                 "current" => {
-                    match serde_json::from_str::<PipeCurrentMsg>(trimmed) {
-                        Ok(cur) if cur.p.is_empty() => {
-                            // monitor 明确表示当前没有可统计的前台应用
-                            crate::plugins::current::clear_current(&plugins, &pool).await;
-                        }
-                        Ok(cur) => {
-                            // s 缺失/非法/超前时退化为当前时间，避免 1970 年或未来时间
-                            let now_ts = chrono::Utc::now().timestamp();
-                            let since_ts = if cur.s >= constants::MIN_VALID_TIMESTAMP
-                                && cur.s <= now_ts + constants::TIMESTAMP_FUTURE_TOLERANCE_SECS
-                            {
-                                cur.s
-                            } else {
-                                if cur.s != 0 {
-                                    tracing::warn!(
-                                        "[Pipe] Invalid current timestamp {} for {}, using now",
-                                        cur.s,
-                                        cur.p
-                                    );
-                                }
-                                now_ts
-                            };
-                            let since = chrono::DateTime::from_timestamp(since_ts, 0)
-                                .unwrap_or_else(chrono::Utc::now)
-                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                            let session_id = if cur.sid.trim().is_empty() {
-                                format!("{}@{}", cur.p, since)
-                            } else {
-                                cur.sid
-                            };
-                            // 主键防御：与 update_app_duration 的落库钳制一致
-                            let session_id: String =
-                                session_id.chars().take(128).collect();
-                            let app = serde_json::json!({
-                                "process": cur.p,
-                                "sessionId": session_id,
-                                "title": serde_json::Value::Null,
-                                "iconPath": cur.i,
-                                "since": since,
-                            });
-                            crate::plugins::current::update_and_broadcast(&plugins, &pool, app)
-                                .await;
-                        }
-                        Err(e) => {
-                            tracing::debug!("[Pipe] Failed to parse current: {}", e);
-                        }
+                    if msg.p.is_empty() {
+                        crate::plugins::current::clear_current(&plugins, &pool).await;
+                    } else {
+                        let now_ts = chrono::Utc::now().timestamp();
+                        let since_ts = if msg.s >= constants::MIN_VALID_TIMESTAMP
+                            && msg.s <= now_ts + constants::TIMESTAMP_FUTURE_TOLERANCE_SECS
+                        {
+                            msg.s
+                        } else {
+                            if msg.s != 0 {
+                                tracing::warn!(
+                                    "[Pipe] Invalid current timestamp {} for {}, using now",
+                                    msg.s,
+                                    msg.p
+                                );
+                            }
+                            now_ts
+                        };
+                        let since = chrono::DateTime::from_timestamp(since_ts, 0)
+                            .unwrap_or_else(chrono::Utc::now)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        let session_id = if msg.sid.trim().is_empty() {
+                            format!("{}@{}", msg.p, since)
+                        } else {
+                            msg.sid.into_owned()
+                        };
+                        let session_id: String = session_id.chars().take(128).collect();
+                        let app = crate::plugins::current::CurrentApp {
+                            process: msg.p.into_owned(),
+                            session_id,
+                            icon_path: msg.i.map(Cow::into_owned),
+                            since,
+                            since_epoch: since_ts,
+                        };
+                        crate::plugins::current::update_and_broadcast(&plugins, &pool, app).await;
                     }
                 }
                 "app" => {
-                    match serde_json::from_str::<PipeAppMsg>(trimmed) {
-                        Ok(extra) => {
-                            let now_ts = chrono::Utc::now().timestamp();
-                            if extra.a < constants::MIN_VALID_TIMESTAMP
-                                || extra.a > now_ts + constants::TIMESTAMP_FUTURE_TOLERANCE_SECS
-                            {
-                                tracing::warn!(
-                                    "[Pipe] Invalid timestamp {} for app {}, dropping",
-                                    extra.a,
-                                    extra.p
-                                );
-                                continue;
-                            }
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if msg.a < constants::MIN_VALID_TIMESTAMP
+                        || msg.a > now_ts + constants::TIMESTAMP_FUTURE_TOLERANCE_SECS
+                    {
+                        tracing::warn!(
+                            "[Pipe] Invalid timestamp {} for app {}, dropping",
+                            msg.a,
+                            msg.p
+                        );
+                        continue;
+                    }
 
-                            let date_time = chrono::DateTime::from_timestamp(extra.a, 0)
-                                .unwrap_or_else(chrono::Utc::now);
+                    let date_time = chrono::DateTime::from_timestamp(msg.a, 0)
+                        .unwrap_or_else(chrono::Utc::now);
+                    let req = UpdateAppDurationRequest {
+                        process_name: msg.p.into_owned(),
+                        duration: msg.d,
+                        start_date_time: date_time,
+                        session_id: msg.sid.into_owned(),
+                        file: msg.f.map(Cow::into_owned),
+                        icon_file: msg.i.map(Cow::into_owned),
+                        description: msg.desc.map(Cow::into_owned),
+                    };
 
-                            let req = UpdateAppDurationRequest {
-                                process_name: extra.p,
-                                duration: extra.d,
-                                start_date_time: date_time,
-                                session_id: extra.sid,
-                                file: extra.f,
-                                icon_file: extra.i,
-                                description: extra.desc,
-                            };
-
-                            if let Err(e) =
-                                writer.update_app_duration(req).await
-                            {
-                                tracing::warn!("[Pipe] Failed to update app duration: {}", e);
-                            } else {
-                                tracing::debug!("[Pipe] App duration updated");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!("[Pipe] Failed to parse app msg: {}", e);
-                        }
+                    if let Err(e) = writer.update_app_duration(req).await {
+                        tracing::warn!("[Pipe] Failed to update app duration: {}", e);
+                    } else {
+                        tracing::debug!("[Pipe] App duration updated");
                     }
                 }
                 _ => {

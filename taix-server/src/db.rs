@@ -66,7 +66,7 @@ pub async fn init_db(db_path: &str, tz_id: &str) -> anyhow::Result<SqlitePool> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full);
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(4)
         .connect_with(opts)
         .await?;
 

@@ -14,8 +14,23 @@ use taix_server::{
     routes, services, single_instance, utils, websocket_manager,
 };
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Failed to build Tokio runtime: {}", error);
+            return;
+        }
+    };
+
+    runtime.block_on(server_main());
+}
+
+async fn server_main() {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))

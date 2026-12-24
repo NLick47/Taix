@@ -4,8 +4,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIS_HIDDEN, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -169,6 +168,14 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_APP_SHUTDOWN => {
+            tracing::info!(
+                target: "taix_shell::tray",
+                "WM_APP_SHUTDOWN received; destroying the tray window"
+            );
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
         WM_NCCREATE => {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             let userdata = cs.lpCreateParams;
@@ -257,6 +264,15 @@ pub fn run_tray(
         config.theme, config.language, config.is_visible
     );
 
+    if !config.is_visible {
+        tracing::info!(
+            target: "taix_shell::tray",
+            "IsEnableTray=false: no tray icon; process keeps supervising server/monitor until shutdown"
+        );
+        shutdown.wait();
+        return Ok(());
+    }
+
     // 菜单主题是进程级设置，且必须在任何菜单创建之前应用。
     super::apply_menu_theme(config.theme);
 
@@ -289,21 +305,19 @@ pub fn run_tray(
         Ok(hwnd) => hwnd,
         Err(e) => {
             tracing::error!(target: "taix_shell::tray", "CreateWindowExW failed: {:#}", e);
+            let data = unsafe { Box::from_raw(userdata_ptr) };
+            let _ = unsafe { DestroyIcon(data.icon) };
+            drop(data);
             return Err(e);
         }
     };
     tracing::info!(target: "taix_shell::tray", "hidden tray window created hwnd={:?}", hwnd);
 
     register_tray_icon(hwnd, ID_TRAYICON, icon, &shutdown);
-
-    if config.is_visible {
-        tracing::info!(target: "taix_shell::tray", "tray icon is visible; awaiting user interaction");
-    } else {
-        set_icon_hidden(hwnd, ID_TRAYICON);
-    }
+    tracing::info!(target: "taix_shell::tray", "tray icon is visible; awaiting user interaction");
 
     let hwnd_value = hwnd.0 as isize;
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("taix-tray-shutdown-watch".to_string())
         .spawn({
             let shutdown = shutdown.clone();
@@ -318,25 +332,16 @@ pub fn run_tray(
                     );
                 }
             }
-        })?;
+        })
+    {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return Err(e.into());
+    }
 
     tracing::info!(target: "taix_shell::tray", "entering message loop");
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        loop {
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                break;
-            }
-
-            if msg.message == WM_APP_SHUTDOWN {
-                tracing::info!(
-                    target: "taix_shell::tray",
-                    "shutdown observed in message loop; destroying the tray window"
-                );
-                let _ = DestroyWindow(hwnd);
-                break;
-            }
-
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -410,26 +415,6 @@ fn create_hidden_window(lp_param: *mut std::ffi::c_void) -> anyhow::Result<HWND>
         )?;
 
         Ok(hwnd)
-    }
-}
-
-/// 隐藏已注册的托盘图标（`IsEnableTray=false` 时使用）。
-///
-/// 进程继续运行以维持对 server / monitor 的监督，只是不在托盘区出现。
-fn set_icon_hidden(hwnd: HWND, id: u32) {
-    tracing::info!(
-        target: "taix_shell::tray",
-        "IsEnableTray=false: tray icon hidden, but the process keeps supervising server/monitor"
-    );
-    unsafe {
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = id;
-        nid.uFlags = NIF_STATE;
-        nid.dwState = NIS_HIDDEN;
-        nid.dwStateMask = NIS_HIDDEN;
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 

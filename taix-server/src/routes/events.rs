@@ -13,6 +13,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
@@ -74,6 +75,7 @@ async fn sse_handler(
         KeepAlive::default().interval(Duration::from_secs(constants::PLUGIN_SSE_KEEPALIVE_SECS));
 
     let rx = state.tx.subscribe();
+    state.reset_current_broadcast();
     let broadcast = broadcast_stream(app.plugin_state.clone(), rx, sub.clone());
 
     if sub == "webui" {
@@ -107,8 +109,8 @@ fn broadcast_stream(
                 recv = rx.recv() => {
                     match recv {
                         Ok(text) => {
-                            let Some(data) = event_for(&text, &sub) else { continue };
-                            let event = Ok(Event::default().data(data));
+                            if !event_matches(&text, &sub) { continue; }
+                            let event = Ok(Event::default().data(text));
                             tokio::select! {
                                 biased;
                                 changed = shutdown.changed() => {
@@ -149,7 +151,7 @@ fn command_stream(
     let (tx, rx) = tokio::sync::mpsc::channel(constants::PLUGIN_COMMAND_QUEUE_MAX);
     // 单订阅者的缓冲上限；指令日志另有上限，泵阻塞不影响其它订阅者
     tokio::spawn(async move {
-        let notifier = state.command_notifier(&id);
+        let mut changes = state.command_notifier(&id);
         let mut shutdown = state.subscribe_shutdown();
         if *shutdown.borrow() {
             return;
@@ -157,6 +159,7 @@ fn command_stream(
         // 插件带持久游标重连时只补投之后的指令；0 = 首次连接，补投日志
         let mut cursor = after;
         loop {
+            changes.borrow_and_update();
             for command in state.commands_after(&id, cursor) {
                 cursor = cursor.max(command.seq);
                 let event = Ok(command_event(&id, &command));
@@ -174,7 +177,6 @@ fn command_stream(
                     }
                 }
             }
-            // 死实例残留的泵可能抢走一次性唤醒，超时兜底重扫，指令最迟 10s 内投出
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -182,7 +184,11 @@ fn command_stream(
                         return;
                     }
                 }
-                _ = tokio::time::timeout(Duration::from_secs(10), notifier.notified()) => {}
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
             }
         }
     });
@@ -204,18 +210,21 @@ fn valid_sub(sub: &str) -> bool {
     sub == "webui" || manifest::valid_id(sub)
 }
 
-fn event_for(text: &str, sub: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    match v.get("type")?.as_str()? {
-        "current" | "plugin-state" => Some(text.to_string()),
-        "config" => {
-            if sub != "webui" && v.get("id").and_then(Value::as_str) == Some(sub) {
-                Some(text.to_string())
-            } else {
-                None
-            }
-        }
-        _ => None,
+fn event_matches(text: &str, sub: &str) -> bool {
+    #[derive(Deserialize)]
+    struct EventMeta<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(default)]
+        id: Option<&'a str>,
+    }
+    let Ok(meta) = serde_json::from_str::<EventMeta<'_>>(text) else {
+        return false;
+    };
+    match meta.kind {
+        "current" | "plugin-state" => true,
+        "config" => sub != "webui" && meta.id == Some(sub),
+        _ => false,
     }
 }
 

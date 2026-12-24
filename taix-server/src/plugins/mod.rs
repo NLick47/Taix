@@ -30,18 +30,20 @@ pub struct PluginState {
     /// 写盘串行化，避免交错 rename
     pub registry_write: tokio::sync::Mutex<()>,
     queues: Mutex<HashMap<String, PluginQueue>>,
-    notify: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    notify: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
     /// 用启动毫秒做种子；从 1 起数会与插件端残留 seq 撞车被去重
     pub seq: AtomicU64,
     pub states: RwLock<HashMap<String, PluginStatus>>,
     pub tx: broadcast::Sender<String>,
     /// monitor 心跳写入
-    pub current_app: RwLock<Option<serde_json::Value>>,
+    pub current_app: RwLock<Option<Arc<current::CurrentApp>>>,
+    pub(crate) last_current_broadcast: Mutex<Option<String>>,
     pub sleep_flag: std::sync::atomic::AtomicBool,
     /// 平台级数据：连续使用段起点；0 = 无段
     pub continuous_since: std::sync::atomic::AtomicI64,
     /// 最近一次 current 心跳的 epoch 秒；0 = 本进程还没收到过
     pub last_current_at: std::sync::atomic::AtomicI64,
+    pub(crate) idle_notify: tokio::sync::Notify,
     /// 心跳静默超过该秒数按空闲/睡眠处理；TAIX_CURRENT_STALE_SECS 可覆盖（测试用）
     pub current_stale_secs: i64,
     pub data_dir: PathBuf,
@@ -129,9 +131,11 @@ impl PluginState {
             states: RwLock::new(HashMap::new()),
             tx,
             current_app: RwLock::new(None),
+            last_current_broadcast: Mutex::new(None),
             sleep_flag: std::sync::atomic::AtomicBool::new(false),
             continuous_since: std::sync::atomic::AtomicI64::new(continuous_since),
             last_current_at: std::sync::atomic::AtomicI64::new(last_current_at),
+            idle_notify: tokio::sync::Notify::new(),
             current_stale_secs: stale_secs,
             data_dir: data_dir.to_path_buf(),
             plugins_dir: plugins_dir.to_path_buf(),
@@ -261,13 +265,24 @@ impl PluginState {
         self.shutdown_tx.subscribe()
     }
 
+    pub(crate) fn notify_activity(&self) {
+        self.idle_notify.notify_one();
+    }
+
+    pub(crate) fn reset_current_broadcast(&self) {
+        *self
+            .last_current_broadcast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     pub(crate) fn lock_queues(&self) -> std::sync::MutexGuard<'_, HashMap<String, PluginQueue>> {
         self.queues.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn lock_notifiers(
         &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Notify>>> {
+    ) -> std::sync::MutexGuard<'_, HashMap<String, tokio::sync::watch::Sender<u64>>> {
         self.notify.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -314,27 +329,21 @@ impl PluginState {
             .unwrap_or(0)
     }
 
-    /// 唤醒投递泵；Notify 只唤醒一个等待者，所以先广播再补许可
     pub fn notify_commands(&self, id: &str) {
-        let notifier = {
-            let mut notifiers = self.lock_notifiers();
-            notifiers
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-                .clone()
-        };
-        notifier.notify_waiters();
-        notifier.notify_one();
+        let mut notifiers = self.lock_notifiers();
+        let sender = notifiers
+            .entry(id.to_string())
+            .or_insert_with(|| tokio::sync::watch::channel(0u64).0);
+        sender.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
-    pub fn command_notifier(&self, id: &str) -> Arc<tokio::sync::Notify> {
+    pub fn command_notifier(&self, id: &str) -> tokio::sync::watch::Receiver<u64> {
         let mut notifiers = self.lock_notifiers();
         notifiers
             .entry(id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-            .clone()
+            .or_insert_with(|| tokio::sync::watch::channel(0u64).0)
+            .subscribe()
     }
-
 }
 
 #[cfg(test)]

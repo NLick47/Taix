@@ -2,8 +2,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
-
 #[derive(Clone)]
 pub struct Shutdown {
     flag: Arc<AtomicBool>,
@@ -51,6 +49,8 @@ impl Shutdown {
 
     pub fn wait_for(&self, total: Duration) -> bool {
         let deadline = std::time::Instant::now() + total;
+        let (lock, cvar) = &*self.wakeup;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.is_requested() {
                 return false;
@@ -59,7 +59,10 @@ impl Shutdown {
             if now >= deadline {
                 return true;
             }
-            std::thread::sleep((deadline - now).min(POLL_INTERVAL));
+            let (next, _) = cvar
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
         }
     }
 

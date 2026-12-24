@@ -139,7 +139,7 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(name: &str, dir: &std::path::Path, sync: bool, stdout: bool, max_bytes: u64) -> Self {
+    fn new(name: &str, dir: &std::path::Path, sync: bool, mut stdout: bool, max_bytes: u64) -> Self {
         let path = dir.join(format!("{name}.log"));
         let opened = fs::create_dir_all(dir)
             .ok()
@@ -151,6 +151,7 @@ impl Writer {
                     "[taix-logging] 日志不落盘（{} 不可写），仅输出到标准流",
                     path.display()
                 );
+                stdout = true;
                 (None, 0)
             }
         };
@@ -158,7 +159,7 @@ impl Writer {
             file, log_dir: dir.to_owned(), sync, stdout, max_bytes, size,
         }
     }
-    fn write(&mut self, buf: &[u8]) {
+    fn write(&mut self, buf: &[u8], flush: bool) {
         if let Some(f) = self.file.as_mut() {
             if self.max_bytes > 0
                 && self.size > 0
@@ -173,7 +174,7 @@ impl Writer {
             }
             if f.write_all(buf).is_ok() {
                 self.size += buf.len() as u64;
-                if self.sync { let _ = f.flush(); }
+                if flush { let _ = f.flush(); }
             }
         }
         if self.stdout {
@@ -212,12 +213,15 @@ impl Sub {
     fn next_id(&self) -> tracing::Id {
         tracing::Id::from_u64(self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1))
     }
+    fn is_enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        let el = Lvl::from_tracing(meta.level());
+        match_lvl(&self.rules, meta.target()).map_or(false, |rl| el <= rl)
+    }
 }
 
 impl tracing::Subscriber for Sub {
     fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
-        let el = Lvl::from_tracing(meta.level());
-        match_lvl(&self.rules, meta.target()).map_or(false, |rl| el <= rl)
+        self.is_enabled(meta)
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id { self.next_id() }
     fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
@@ -226,22 +230,28 @@ impl tracing::Subscriber for Sub {
     fn exit(&self, _: &tracing::Id) {}
     fn clone_span(&self, _id: &tracing::Id) -> tracing::Id { self.next_id() }
     fn drop_span(&self, _: tracing::Id) {}
-    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
+    fn register_callsite(&self, meta: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        if self.is_enabled(meta) {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
     }
     fn event(&self, ev: &tracing::Event<'_>) {
         let mut guard = match LOGGER.get().and_then(|l| l.lock().ok()) { Some(g) => g, None => return };
         let w = &mut *guard;
         let meta = ev.metadata();
+        let level = Lvl::from_tracing(meta.level());
+        let flush = w.sync && (cfg!(debug_assertions) || level <= I);
         let (s, ms) = now();
         Buf::with(|buf| {
             write_ts(buf, s, ms);
             let _ = write!(buf, " {} {}: {}:{}",
-                           Lvl::from_tracing(meta.level()).as_str(),
+                           level.as_str(),
                            meta.target(), meta.file().unwrap_or("?"), meta.line().unwrap_or(0));
             { let mut v = Visitor(buf); ev.record(&mut v); }
             buf.push(b'\n');
-            w.write(buf);
+            w.write(buf, flush);
         });
     }
 }
@@ -312,7 +322,16 @@ pub fn init(name: &str, default_filter: &str, panic_mode: PanicMode, max_log_byt
     let rules = parse_rules(&filter);
 
     let sync = matches!(panic_mode, PanicMode::SyncFile);
-    let stdout = cfg!(debug_assertions) || sync;
+    let stdout = match std::env::var("TAIX_LOG_STDOUT") {
+        Ok(value) => {
+            let value = value.trim();
+            !(value.is_empty()
+                || value == "0"
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => cfg!(debug_assertions),
+    };
     let log_dir = log_dir();
     let writer = Writer::new(name, &log_dir, sync, stdout, max_log_bytes);
     let _ = LOGGER.set(Mutex::new(writer));
@@ -331,9 +350,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("taix-logging-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut w = Writer::new("test", &dir, true, false, 40);
-        w.write(b"1234567890123456789012345678901234567890");
+        w.write(b"1234567890123456789012345678901234567890", true);
         assert_eq!(fs::metadata(dir.join("test.log")).unwrap().len(), 40);
-        w.write(b"next\n");
+        w.write(b"next\n", true);
         assert_eq!(fs::read_to_string(dir.join("test.log")).unwrap(), "next\n");
         let _ = fs::remove_dir_all(&dir);
     }

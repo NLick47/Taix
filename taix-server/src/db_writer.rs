@@ -618,7 +618,13 @@ async fn process(
             let _ = reply.send(result);
         }
         WriteCmd::AppDuration { req, reply } => {
-            finish!(AppTimerService::update_app_duration(&mut *conn, req).await, reply);
+            finish_after!(
+                AppTimerService::update_app_duration(&mut *conn, req).await,
+                reply,
+                async {
+                    crate::plugins::current::invalidate_today_seconds_cache();
+                }
+            );
         }
         WriteCmd::UpdateIcon {
             site_id,
@@ -756,7 +762,13 @@ async fn process(
             );
         }
         WriteCmd::CleanupDedup { reply } => {
-            finish!(AppTimerService::cleanup_expired_dedup_records(&mut *conn).await, reply);
+            finish_after!(
+                AppTimerService::cleanup_expired_dedup_records(&mut *conn).await,
+                reply,
+                async {
+                    crate::plugins::current::invalidate_today_seconds_cache();
+                }
+            );
         }
         WriteCmd::CleanupSessions { days, reply } => {
             finish!(AppTimerService::cleanup_expired_sessions(&mut *conn, days).await, reply);

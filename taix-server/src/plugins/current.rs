@@ -1,9 +1,12 @@
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::constants;
 use crate::plugins::PluginState;
 use crate::utils::host_timezone;
 
@@ -16,6 +19,8 @@ pub const CONTINUOUS_STATE_FILE: &str = "continuous.json";
 /// 落盘刷新间隔；值不变就不写，空闲时零写入
 const PERSIST_INTERVAL_SECS: i64 = 60;
 
+const WATCHDOG_FALLBACK_SECS: u64 = 5;
+
 /// 时钟回拨 / 超前的容忍量
 const CLOCK_SKEW_SECS: i64 = 60;
 
@@ -24,6 +29,15 @@ fn now_epoch() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentApp {
+    pub process: String,
+    pub session_id: String,
+    pub icon_path: Option<String>,
+    pub since: String,
+    pub since_epoch: i64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -89,35 +103,91 @@ fn is_idle(state: &PluginState, now: i64) -> bool {
         )
 }
 
-/// 宿主机时区的日期标签（YYYY-MM-DD）
-fn today_date() -> String {
-    chrono::Utc::now()
-        .with_timezone(&host_timezone())
-        .format("%Y-%m-%d")
-        .to_string()
+struct TodayInfo {
+    date: String,
+    day_start: i64,
+    valid_until: i64,
 }
 
-/// 宿主机时区今天 0 点的 epoch 秒（DST 空洞日取当天第一个存在的本地时刻）
-fn today_start_epoch() -> i64 {
+static TODAY_INFO: OnceLock<RwLock<Option<TodayInfo>>> = OnceLock::new();
+
+fn today_info() -> (String, i64) {
+    let now = chrono::Utc::now();
+    let timestamp = now.timestamp();
+    let cache = TODAY_INFO.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read() {
+        if let Some(info) = guard.as_ref() {
+            if timestamp >= info.day_start && timestamp < info.valid_until {
+                return (info.date.clone(), info.day_start);
+            }
+        }
+    }
+
     let tz = host_timezone();
-    let today = chrono::Utc::now().with_timezone(&tz).date_naive();
-    crate::utils::tz_date_to_utc_range(today, &tz).0.timestamp()
+    let today = now.with_timezone(&tz).date_naive();
+    let (start, end) = crate::utils::tz_date_to_utc_range(today, &tz);
+    let info = TodayInfo {
+        date: today.format("%Y-%m-%d").to_string(),
+        day_start: start.timestamp(),
+        valid_until: end.timestamp(),
+    };
+    let result = (info.date.clone(), info.day_start);
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some(info);
+    }
+    result
+}
+
+static TODAY_SECONDS_CACHE: OnceLock<Mutex<HashMap<String, (i64, i64)>>> = OnceLock::new();
+
+fn today_seconds_cache() -> &'static Mutex<HashMap<String, (i64, i64)>> {
+    TODAY_SECONDS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_today_seconds_cache() {
+    if let Some(cache) = TODAY_SECONDS_CACHE.get() {
+        if let Ok(mut cache) = cache.lock() {
+            cache.clear();
+        }
+    }
 }
 
 /// 该进程今日的**已结算**时长；跨 0 点的会话只计与今天的重叠部分
 pub async fn today_seconds(pool: &SqlitePool, process: &str, day_start_epoch: i64) -> i64 {
-    match sqlx::query_scalar::<_, i64>(
+    if let Ok(cache) = today_seconds_cache().lock() {
+        if let Some(&(cached_day, seconds)) = cache.get(process) {
+            if cached_day == day_start_epoch {
+                return seconds;
+            }
+        }
+    }
+
+    let floor = chrono::DateTime::from_timestamp(day_start_epoch - constants::SECS_PER_DAY, 0)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
+    let result = sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(SUM(MAX(0, (CAST(strftime('%s', StartDateTime) AS INTEGER) + Duration) \
          - MAX(CAST(strftime('%s', StartDateTime) AS INTEGER), ?2))), 0) \
          FROM AppDurationRequests \
-         WHERE ProcessName = ?1 AND CAST(strftime('%s', StartDateTime) AS INTEGER) + Duration > ?2",
+         WHERE ProcessName = ?1 AND StartDateTime >= ?3 \
+         AND CAST(strftime('%s', StartDateTime) AS INTEGER) + Duration > ?2",
     )
     .bind(process)
     .bind(day_start_epoch)
+    .bind(&floor)
     .fetch_one(pool)
-    .await
-    {
-        Ok(seconds) => seconds,
+    .await;
+
+    match result {
+        Ok(seconds) => {
+            if let Ok(mut cache) = today_seconds_cache().lock() {
+                if cache.len() >= 1024 {
+                    cache.clear();
+                }
+                cache.insert(process.to_string(), (day_start_epoch, seconds));
+            }
+            seconds
+        }
         Err(error) => {
             tracing::warn!(
                 target: "taix_server::plugins",
@@ -130,44 +200,148 @@ pub async fn today_seconds(pool: &SqlitePool, process: &str, day_start_epoch: i6
     }
 }
 
-pub async fn snapshot(state: &PluginState, pool: &SqlitePool) -> Value {
+#[derive(Serialize)]
+struct CurrentAppPayload<'a> {
+    process: &'a str,
+    #[serde(rename = "sessionId")]
+    session_id: &'a str,
+    title: Option<&'a str>,
+    #[serde(rename = "iconPath")]
+    icon_path: Option<&'a str>,
+    since: &'a str,
+    today: &'a str,
+    #[serde(rename = "todaySeconds")]
+    today_seconds: i64,
+}
+
+struct AppSnapshot {
+    app: Arc<CurrentApp>,
+    today: String,
+    today_seconds: i64,
+}
+
+struct SnapshotData {
+    app: Option<AppSnapshot>,
+    sleep: bool,
+    continuous_since: Option<String>,
+}
+
+impl SnapshotData {
+    fn app_payload(&self) -> Option<CurrentAppPayload<'_>> {
+        self.app.as_ref().map(|snapshot| CurrentAppPayload {
+            process: &snapshot.app.process,
+            session_id: &snapshot.app.session_id,
+            title: None,
+            icon_path: snapshot.app.icon_path.as_deref(),
+            since: &snapshot.app.since,
+            today: &snapshot.today,
+            today_seconds: snapshot.today_seconds,
+        })
+    }
+
+    fn to_snapshot_value(&self) -> Value {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            app: Option<CurrentAppPayload<'a>>,
+            sleep: bool,
+            #[serde(rename = "continuousSince")]
+            continuous_since: Option<&'a str>,
+        }
+        serde_json::to_value(Payload {
+            app: self.app_payload(),
+            sleep: self.sleep,
+            continuous_since: self.continuous_since.as_deref(),
+        })
+        .unwrap_or(Value::Null)
+    }
+
+    fn to_envelope_string(&self) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            app: Option<CurrentAppPayload<'a>>,
+            sleep: bool,
+            #[serde(rename = "continuousSince")]
+            continuous_since: Option<&'a str>,
+        }
+        serde_json::to_string(&Envelope {
+            kind: "current",
+            app: self.app_payload(),
+            sleep: self.sleep,
+            continuous_since: self.continuous_since.as_deref(),
+        })
+    }
+}
+
+async fn collect_snapshot(state: &PluginState, pool: &SqlitePool) -> SnapshotData {
     let idle = is_idle(state, now_epoch());
     let continuous_since = state.continuous_since.load(Ordering::Relaxed);
-    let app = state.current_app.read().await.clone();
+    let continuous_since = if !idle && continuous_since > 0 {
+        chrono::DateTime::from_timestamp(continuous_since, 0)
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    } else {
+        None
+    };
 
+    let app = state.current_app.read().await.clone();
     let app = match app {
-        Some(mut app) => {
-            if let Some(process) = app["process"].as_str().map(str::to_string) {
-                let secs = today_seconds(pool, &process, today_start_epoch()).await;
-                app["today"] = json!(today_date());
-                app["todaySeconds"] = json!(secs);
-            }
-            Some(app)
+        Some(app) => {
+            let (today, day_start) = today_info();
+            let seconds = today_seconds(pool, &app.process, day_start).await;
+            Some(AppSnapshot {
+                app,
+                today,
+                today_seconds: seconds,
+            })
         }
         None => None,
     };
 
-    // 段起点 RFC3339 UTC；null = 空闲/睡眠中（连续使用类插件据此冻结）
-    let continuous_since = if !idle && continuous_since > 0 {
-        json!(chrono::DateTime::from_timestamp(continuous_since, 0)
-            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
-    } else {
-        Value::Null
+    SnapshotData {
+        app,
+        sleep: idle,
+        continuous_since,
+    }
+}
+
+pub async fn snapshot(state: &PluginState, pool: &SqlitePool) -> Value {
+    collect_snapshot(state, pool).await.to_snapshot_value()
+}
+
+async fn broadcast_current(state: &PluginState, pool: &SqlitePool) {
+    if state.tx.receiver_count() == 0 {
+        state.reset_current_broadcast();
+        return;
+    }
+    let snapshot = collect_snapshot(state, pool).await;
+    let payload = match snapshot.to_envelope_string() {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::warn!(
+                target: "taix_server::plugins",
+                "current envelope serialize failed: {}",
+                error
+            );
+            return;
+        }
     };
-
-    json!({ "app": app, "sleep": idle, "continuousSince": continuous_since })
+    {
+        let mut last = state
+            .last_current_broadcast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(payload.as_str()) {
+            return;
+        }
+        *last = Some(payload.clone());
+    }
+    if state.tx.send(payload).is_err() {
+        state.reset_current_broadcast();
+    }
 }
 
-fn envelope(snap: &Value) -> Value {
-    json!({
-        "type": "current",
-        "app": snap["app"].clone(),
-        "sleep": snap["sleep"].clone(),
-        "continuousSince": snap["continuousSince"].clone(),
-    })
-}
-
-pub async fn update_and_broadcast(state: &PluginState, pool: &SqlitePool, app: Value) {
+pub async fn update_and_broadcast(state: &PluginState, pool: &SqlitePool, app: CurrentApp) {
     let now = now_epoch();
     // 静默期后的首拍 = 用户回来了：退出空闲并重开连续段；
     // 常规节拍（5s 一拍）与应用切换都不动连续段
@@ -177,15 +351,12 @@ pub async fn update_and_broadcast(state: &PluginState, pool: &SqlitePool, app: V
         state.continuous_since.store(now, Ordering::Relaxed);
     }
     state.last_current_at.store(now, Ordering::Relaxed);
+    state.notify_activity();
     if restarted {
         persist(state).await;
     }
-    *state.current_app.write().await = Some(app);
-    if state.tx.receiver_count() == 0 {
-        return;
-    }
-    let snap = snapshot(state, pool).await;
-    let _ = state.tx.send(envelope(&snap).to_string());
+    *state.current_app.write().await = Some(Arc::new(app));
+    broadcast_current(state, pool).await;
 }
 
 pub async fn set_sleep(state: &PluginState, pool: &SqlitePool, sleeping: bool) {
@@ -201,12 +372,9 @@ pub async fn set_sleep(state: &PluginState, pool: &SqlitePool, sleeping: bool) {
         // 睡前快照已经结算，清掉，等下一拍 current 再填
         *state.current_app.write().await = None;
     }
+    state.notify_activity();
     persist(state).await;
-    if state.tx.receiver_count() == 0 {
-        return;
-    }
-    let snap = snapshot(state, pool).await;
-    let _ = state.tx.send(envelope(&snap).to_string());
+    broadcast_current(state, pool).await;
 }
 
 /// monitor 明确表示「当前没有可统计的前台应用」时清理快照，
@@ -214,12 +382,9 @@ pub async fn set_sleep(state: &PluginState, pool: &SqlitePool, sleeping: bool) {
 pub async fn clear_current(state: &PluginState, pool: &SqlitePool) {
     state.last_current_at.store(now_epoch(), Ordering::Relaxed);
     state.sleep_flag.store(false, Ordering::Relaxed);
+    state.notify_activity();
     *state.current_app.write().await = None;
-    if state.tx.receiver_count() == 0 {
-        return;
-    }
-    let snap = snapshot(state, pool).await;
-    let _ = state.tx.send(envelope(&snap).to_string());
+    broadcast_current(state, pool).await;
 }
 
 /// 未结算的进行中会话只有这里能给出；空闲/睡眠期间没有进行中会话
@@ -229,11 +394,9 @@ pub async fn ongoing_session(state: &PluginState, pool: &SqlitePool) -> Option<(
         return None;
     }
     let app = state.current_app.read().await.clone()?;
-    let process = app["process"].as_str()?.to_string();
-    let since = chrono::DateTime::parse_from_rfc3339(app["since"].as_str()?)
-        .ok()?
-        .timestamp();
-    let session_id = app["sessionId"].as_str()?;
+    let process = app.process.clone();
+    let since = app.since_epoch;
+    let session_id = app.session_id.as_str();
 
     let mut settled = sqlx::query_scalar::<_, i64>(
         "SELECT 1 FROM AppDurationRequests WHERE SessionId = ?1 LIMIT 1",
@@ -272,28 +435,50 @@ pub async fn ongoing_session(state: &PluginState, pool: &SqlitePool) -> Option<(
 /// 心跳看门狗：monitor 静默（崩溃 / 事件丢失 / 平台没上报空闲）超过阈值时，
 /// 按「空闲」广播一次 current 信封，让插件冻结；之后首个心跳自动重开连续段
 pub async fn run_idle_watchdog(state: Arc<PluginState>, pool: SqlitePool) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_persist = now_epoch();
+    let persist_interval =
+        std::time::Duration::from_secs(PERSIST_INTERVAL_SECS.max(1) as u64);
+    let mut next_persist = tokio::time::Instant::now() + persist_interval;
     loop {
-        tick.tick().await;
         let now = now_epoch();
-        if now - last_persist >= PERSIST_INTERVAL_SECS {
-            persist(&state).await;
-            last_persist = now;
-        }
+        let sleeping = state.sleep_flag.load(Ordering::Relaxed);
         let last = state.last_current_at.load(Ordering::Relaxed);
-        if state.sleep_flag.load(Ordering::Relaxed)
-            || !heartbeat_stale(last, now, state.current_stale_secs)
-        {
+
+        if !sleeping && heartbeat_stale(last, now, state.current_stale_secs) {
+            tracing::info!(
+                target: "taix_server::plugins",
+                "current 心跳静默 {}s，按空闲处理",
+                now - last
+            );
+            set_sleep(&state, &pool, true).await;
             continue;
         }
-        tracing::info!(
-            target: "taix_server::plugins",
-            "current 心跳静默 {}s，按空闲处理",
-            now - last
-        );
-        set_sleep(&state, &pool, true).await;
+
+        if !sleeping && tokio::time::Instant::now() >= next_persist {
+            persist(&state).await;
+            next_persist = tokio::time::Instant::now() + persist_interval;
+        }
+
+        if sleeping {
+            state.idle_notify.notified().await;
+            continue;
+        }
+
+        let stale_wait = if last > 0 {
+            let wait_secs = (last + state.current_stale_secs + 1 - now).max(0) as u64;
+            Some(std::time::Duration::from_secs(wait_secs))
+        } else {
+            None
+        };
+        let persist_wait = next_persist.saturating_duration_since(tokio::time::Instant::now());
+        let fallback_wait = std::time::Duration::from_secs(WATCHDOG_FALLBACK_SECS);
+        let wait = stale_wait
+            .map_or(persist_wait, |stale| stale.min(persist_wait))
+            .min(fallback_wait);
+
+        tokio::select! {
+            _ = state.idle_notify.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 

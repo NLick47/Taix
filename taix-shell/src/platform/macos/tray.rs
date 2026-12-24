@@ -1,7 +1,7 @@
 use cocoa::{
     appkit::{
-        NSApp, NSApplication, NSApplicationActivateIgnoringOtherApps, NSMenu, NSMenuItem,
-        NSRunningApplication, NSStatusBar, NSStatusItem,
+        NSApp, NSApplication, NSApplicationActivationPolicyAccessory, NSMenu, NSMenuItem,
+        NSStatusBar, NSStatusItem,
     },
     base::{id, nil, NO, YES},
     foundation::{NSPoint, NSString},
@@ -305,29 +305,35 @@ pub fn run_tray(
     );
 
     unsafe {
-        let app = NSApp();
         spawn_signal_bridge(shutdown.clone())?;
         super::install_termination_handler();
-        spawn_run_loop_stopper(shutdown.clone());
 
         if config.is_visible {
-            app.activateIgnoringOtherApps_(YES);
-            install_status_item(cmd_tx, config.language, shutdown);
+            let app = NSApp();
+            let _ = app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
+            if shutdown.is_requested() {
+                tracing::info!(target: "taix_shell::tray", "shutdown requested before tray startup; skipping NSApp.run()");
+                return Ok(());
+            }
+            install_status_item(cmd_tx, config.language, shutdown.clone());
+            spawn_run_loop_stopper(shutdown.clone());
+            if shutdown.is_requested() {
+                tracing::info!(target: "taix_shell::tray", "shutdown requested before NSApp.run(); skipping run loop");
+                return Ok(());
+            }
 
-            let current_app = NSRunningApplication::currentApplication(nil);
-            current_app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps);
-            tracing::debug!(target: "taix_shell::tray", "app activated; status item is visible");
+            tracing::info!(target: "taix_shell::tray", "entering NSApp.run()");
+            app.run();
+            tracing::info!(target: "taix_shell::tray", "NSApp.run() returned; run_tray returning");
         } else {
             tracing::info!(
                 target: "taix_shell::tray",
                 "IsEnableTray=false: no status item created, the process keeps supervising server/monitor; only SIGTERM/SIGINT can stop it"
             );
+            shutdown.wait();
+            tracing::info!(target: "taix_shell::tray", "tray disabled loop exited; run_tray returning");
         }
-
-        tracing::info!(target: "taix_shell::tray", "entering NSApp.run()");
-        app.run();
     }
 
-    tracing::info!(target: "taix_shell::tray", "NSApp.run() returned; run_tray returning");
     Ok(())
 }

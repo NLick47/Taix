@@ -22,8 +22,15 @@ pub struct PluginSupervisor {
     shutdown: Shutdown,
     /// 全量扫描缓存：(扫描指纹, 结果)。目录与已发现 plugin.json 的 mtime 均未变时复用，
     /// 不再重复 read_dir + 解析全部清单；就地修改 plugin.json 也会触发重扫。
-    scan_cache: std::sync::Mutex<Option<(ScanFingerprint, Arc<Vec<Installed>>)>>,
-    registry_cache: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Option<u64>, HashMap<String, bool>)>>,
+    scan_cache: std::sync::Mutex<Option<(ScanFingerprint, Arc<Vec<Arc<Installed>>>)>>,
+    registry_cache: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Option<u64>, Arc<HashMap<String, bool>>)>>,
+    desired_cache: std::sync::Mutex<Option<DesiredCache>>,
+}
+
+struct DesiredCache {
+    manifests: Arc<Vec<Arc<Installed>>>,
+    enabled: Arc<HashMap<String, bool>>,
+    desired: Arc<HashMap<String, (Arc<Installed>, PathBuf)>>,
 }
 
 impl PluginSupervisor {
@@ -38,6 +45,7 @@ impl PluginSupervisor {
             shutdown,
             scan_cache: std::sync::Mutex::new(None),
             registry_cache: std::sync::Mutex::new(None),
+            desired_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -68,7 +76,7 @@ impl PluginSupervisor {
 
     /// 指纹门控的清单扫描：目录与所有子项的 plugin.json 元数据未变时复用上一拍结果。
     /// 新增/删除插件目录、补写/修复/就地修改清单都会触发重扫。
-    fn scan_cached(&self) -> Arc<Vec<Installed>> {
+    fn scan_cached(&self) -> Arc<Vec<Arc<Installed>>> {
         let mut cache = self.scan_cache.lock().unwrap_or_else(|e| e.into_inner());
         // 借用缓存中的指纹做比较，避免每拍克隆整份指纹；扫描期间落进来的变化由下一拍兜住
         let changed = {
@@ -76,6 +84,7 @@ impl PluginSupervisor {
             taix_plugin_manifest::scan_if_changed(&self.plugins_dir, last)
         };
         if let Some((fingerprint, manifests)) = changed {
+            let manifests = manifests.into_iter().map(Arc::new).collect();
             *cache = Some((fingerprint, Arc::new(manifests)));
         }
         cache
@@ -84,24 +93,36 @@ impl PluginSupervisor {
             .unwrap_or_else(|| Arc::new(Vec::new()))
     }
 
-    fn desired(&self) -> HashMap<String, (Installed, PathBuf)> {
+    fn desired(&self) -> Arc<HashMap<String, (Arc<Installed>, PathBuf)>> {
         let enabled = self.read_enabled();
-        let mut out = HashMap::new();
-
         let manifests = self.scan_cached();
+        if let Ok(cache) = self.desired_cache.lock() {
+            if let Some(cached) = cache.as_ref() {
+                if Arc::ptr_eq(&cached.manifests, &manifests)
+                    && Arc::ptr_eq(&cached.enabled, &enabled)
+                {
+                    return Arc::clone(&cached.desired);
+                }
+            }
+        }
+
+        let mut out = HashMap::new();
+        let mut all_resolved = true;
         for installed in manifests.iter() {
-            if !enabled.get(&installed.manifest.id).copied().unwrap_or(false) {
+            let id = &installed.manifest.id;
+            if !enabled.get(id).copied().unwrap_or(false) {
                 continue;
             }
             let dir = installed.dir();
-            let entry = installed.manifest.entry.clone();
-            let Some(entry_path) = resolve_entry(&dir, &entry) else {
-                let key = format!("entry|{}|{}", installed.manifest.id, entry);
+            let entry = &installed.manifest.entry;
+            let Some(entry_path) = resolve_entry(&dir, entry) else {
+                all_resolved = false;
+                let key = format!("entry|{}|{}", id, entry);
                 if log_once(&key) {
                     tracing::warn!(
                         target: "taix_shell::plugins",
                         "plugin '{}': entry {} not found in {}, skipping",
-                        installed.manifest.id,
+                        id,
                         entry,
                         dir.display()
                     );
@@ -109,15 +130,25 @@ impl PluginSupervisor {
                     tracing::debug!(
                         target: "taix_shell::plugins",
                         "plugin '{}': entry {} still missing",
-                        installed.manifest.id,
+                        id,
                         entry
                     );
                 }
                 continue;
             };
-            out.insert(installed.manifest.id.clone(), (installed.clone(), entry_path));
+            out.insert(id.clone(), (Arc::clone(installed), entry_path));
         }
-        out
+        let desired = Arc::new(out);
+        if all_resolved {
+            if let Ok(mut cache) = self.desired_cache.lock() {
+                *cache = Some(DesiredCache {
+                    manifests: Arc::clone(&manifests),
+                    enabled: Arc::clone(&enabled),
+                    desired: Arc::clone(&desired),
+                });
+            }
+        }
+        desired
     }
 
     fn reconcile(&self, running: &mut HashMap<String, RunningPlugin>) {
@@ -161,12 +192,14 @@ impl PluginSupervisor {
             let _ = r.handle.join();
         }
 
-        for (id, (installed, entry_path)) in desired {
-            if running.contains_key(&id) {
+        for (id, (installed, entry_path)) in desired.iter() {
+            if running.contains_key(id) {
                 continue;
             }
             let manifest_mtime = mtime_of(&installed.json_path);
-            let entry_mtime = mtime_of(&entry_path);
+            let Some(entry_mtime) = mtime_of(entry_path) else {
+                continue;
+            };
             let exe_name = entry_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -183,12 +216,14 @@ impl PluginSupervisor {
                     self.data_dir.to_string_lossy().to_string(),
                 ],
                 capture_output: false,
+                shutdown_grace: Duration::ZERO,
             };
             let plugin_shutdown = self.shutdown.child();
             let supervise_shutdown = plugin_shutdown.clone();
             let data_dir = self.data_dir.clone();
+            let thread_name = format!("sup-plugin-{}", id);
             let handle = std::thread::Builder::new()
-                .name(format!("sup-plugin-{}", id))
+                .name(thread_name)
                 .spawn(move || {
                     ServiceManager::new(Some(data_dir)).supervise(&target, supervise_shutdown);
                 })
@@ -199,12 +234,12 @@ impl PluginSupervisor {
             };
             tracing::info!(target: "taix_shell::plugins", "plugin '{}' supervision started entry={:?}", id, entry_path);
             running.insert(
-                id,
+                id.clone(),
                 RunningPlugin {
                     shutdown: plugin_shutdown,
                     handle,
                     manifest_mtime,
-                    entry_mtime,
+                    entry_mtime: Some(entry_mtime),
                 },
             );
         }
@@ -218,7 +253,7 @@ impl PluginSupervisor {
         }
     }
 
-    fn read_enabled(&self) -> HashMap<String, bool> {
+    fn read_enabled(&self) -> Arc<HashMap<String, bool>> {
         let path = self.data_dir.join("plugins").join("registry.json");
         let meta = std::fs::metadata(&path).ok();
         let mtime = meta.as_ref().and_then(|m| m.modified().ok());
@@ -226,14 +261,14 @@ impl PluginSupervisor {
         if let Ok(cache) = self.registry_cache.lock() {
             if let Some((cached_mtime, cached_len, enabled)) = cache.as_ref() {
                 if *cached_mtime == mtime && *cached_len == len {
-                    return enabled.clone();
+                    return Arc::clone(enabled);
                 }
             }
         }
 
-        let enabled = read_enabled_file(&path);
+        let enabled = Arc::new(read_enabled_file(&path));
         if let Ok(mut cache) = self.registry_cache.lock() {
-            *cache = Some((mtime, len, enabled.clone()));
+            *cache = Some((mtime, len, Arc::clone(&enabled)));
         }
         enabled
     }
@@ -374,6 +409,7 @@ mod tests {
             shutdown: Shutdown::new(),
             scan_cache: std::sync::Mutex::new(None),
             registry_cache: std::sync::Mutex::new(None),
+            desired_cache: std::sync::Mutex::new(None),
         };
 
         // 空目录：记录 mtime，重复调用复用缓存

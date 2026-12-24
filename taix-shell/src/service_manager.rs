@@ -5,6 +5,8 @@ use std::time::Duration;
 use crate::constants::default_data_dir;
 use crate::shutdown::Shutdown;
 
+const SUPERVISE_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone)]
 pub struct MonitorConfig {
     pub inactive_threshold: i32,
@@ -70,6 +72,7 @@ pub struct SupervisedTarget {
     /// 把子进程 stdout/stderr 落到 <exe_dir>/Logs/taix-monitor.out.log
     /// （macOS monitor 是 Swift print 日志，没有自己的文件日志）
     pub capture_output: bool,
+    pub shutdown_grace: Duration,
 }
 
 impl SupervisedTarget {
@@ -80,11 +83,17 @@ impl SupervisedTarget {
             exe_name: exe_name.to_string(),
             args,
             capture_output: false,
+            shutdown_grace: Duration::ZERO,
         }
     }
 
     pub fn with_captured_output(mut self) -> Self {
         self.capture_output = true;
+        self
+    }
+
+    pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = grace;
         self
     }
 }
@@ -133,7 +142,8 @@ impl ServiceManager {
             &SupervisedTarget::exe(
                 crate::constants::SERVER_EXE_NAME,
                 build_data_dir_args(&self.data_dir),
-            ),
+            )
+            .with_shutdown_grace(Duration::from_secs(6)),
             shutdown,
         );
 
@@ -268,7 +278,7 @@ impl ServiceManager {
                         tracing::info!(target: "taix_shell::service", "{}: pre-existing pid={} exited", exe_name, pid);
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs(1));
+                    let _ = shutdown.wait_for(SUPERVISE_POLL_INTERVAL);
                 }
                 continue;
             }
@@ -316,8 +326,7 @@ impl ServiceManager {
                     "{}: shutdown during startup grace period; killing pid={}",
                     exe_name, pid
                 );
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(&mut child, pid, exe_name, target.shutdown_grace);
                 return;
             }
             if !crate::platform::is_process_alive(pid) {
@@ -339,8 +348,7 @@ impl ServiceManager {
                         "{}: shutdown observed; killing pid={} (uptime {:?})",
                         exe_name, pid, started.elapsed()
                     );
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_child(&mut child, pid, exe_name, target.shutdown_grace);
                     return;
                 }
                 match child.try_wait() {
@@ -353,7 +361,7 @@ impl ServiceManager {
                         break;
                     }
                     Ok(None) => {
-                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = shutdown.wait_for(SUPERVISE_POLL_INTERVAL);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -383,6 +391,45 @@ impl ServiceManager {
             }
         }
     }
+}
+
+fn stop_child(child: &mut std::process::Child, pid: u32, exe_name: &str, grace: Duration) {
+    #[cfg(not(unix))]
+    let _ = (pid, exe_name, grace);
+
+    #[cfg(unix)]
+    if !grace.is_zero() {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    tracing::info!(
+                        target: "taix_shell::service",
+                        "{}: pid={} exited gracefully ({})",
+                        exe_name, pid, describe_status(&status)
+                    );
+                    return;
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => return,
+            }
+        }
+        tracing::warn!(
+            target: "taix_shell::service",
+            "{}: pid={} did not exit within {:?}; forcing kill",
+            exe_name, pid, grace
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// 把 `ExitStatus` 拼成可读文本。Unix 下被信号杀死时 `code()` 返回 `None` ——
