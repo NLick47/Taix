@@ -15,6 +15,15 @@ fi
 APP_NAME="Taix"
 TEMP_DIR="/tmp/taix-dmg-build-$VERSION"
 
+# 签名 / 公证（可选）：
+#   CODESIGN_IDENTITY  默认 "-"（ad-hoc）；有 Developer ID Application 证书时传入证书名
+#   NOTARY_PROFILE     notarytool keychain profile 名称；设置后对 Taix.app 与 DMG 公证并 staple
+IDENTITY="${CODESIGN_IDENTITY:--}"
+SIGN_ARGS=(--force --sign "$IDENTITY")
+if [ "$IDENTITY" != "-" ]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+fi
+
 # 根据目标架构生成 DMG 名称
 if [ -n "$TARGET_DIR" ]; then
     # 从 target 目录名提取架构 (如 aarch64-apple-darwin -> arm64)
@@ -28,38 +37,41 @@ echo "ROOT_DIR:   $ROOT_DIR"
 echo "VERSION:    $VERSION"
 echo "OUTPUT_DIR: $OUTPUT_DIR"
 echo "TARGET_DIR: ${TARGET_DIR:-<auto>}"
+echo "IDENTITY:   $IDENTITY"
+echo "NOTARY:     ${NOTARY_PROFILE:-<disabled>}"
 echo ""
 
 rm -rf "$TEMP_DIR"
 mkdir -p "$TEMP_DIR"
 
 if [ -z "$TARGET_DIR" ]; then
-    echo "[1/5] Building taix-shell..."
+    echo "[1/6] Building taix-shell..."
     cd "$ROOT_DIR/taix-shell"
     cargo build --release 2>&1 | tail -3
 
-    echo "[2/5] Building taix-monitor-macos..."
+    echo "[2/6] Building taix-monitor-macos..."
     cd "$ROOT_DIR/taix-monitor-macos"
     swift build -c release 2>&1 | tail -3
 
-    echo "[3/5] Building taix-server..."
+    echo "[3/6] Building taix-server..."
     cd "$ROOT_DIR/taix-server"
     cargo build --release 2>&1 | tail -3
 
-    echo "[3.5/5] Building taix-plugin-reminder..."
+    echo "[3.5/6] Building taix-plugin-reminder..."
     cd "$ROOT_DIR/taix-plugins/reminder"
     cargo build --release 2>&1 | tail -3
 fi
 
-echo "[4/5] Publishing Taix.Client (AOT)..."
+echo "[4/6] Publishing Taix.Client (AOT)..."
 cd "$ROOT_DIR/Taix.Client"
 dotnet publish -c Release -r osx-arm64 --self-contained true \
   -p:PublishAot=true -p:StripSymbols=true \
+  -p:Version="$VERSION" \
   -p:AssemblyTitle="$APP_NAME" \
   -p:Product="$APP_NAME" \
   -o "$TEMP_DIR/client-publish" 2>&1 | tail -5
 
-echo "[5/5] Creating .app bundle..."
+echo "[5/6] Assembling payload..."
 
 APP_BUNDLE="$TEMP_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -110,9 +122,6 @@ EOF
 if [ -f "$ROOT_DIR/taix-shell/resources/icons/taix.icns" ]; then
     cp "$ROOT_DIR/taix-shell/resources/icons/taix.icns" "$RESOURCES_DIR/AppIcon.icns"
 fi
-
-echo "Signing app..."
-codesign --force --deep --sign - "$APP_BUNDLE"
 
 TOOLS_DIR="$TEMP_DIR/TaixTools"
 mkdir -p "$TOOLS_DIR"
@@ -179,19 +188,26 @@ echo "Copied taix-plugin-reminder ui -> TaixTools/plugins/reminder/ui"
 "$ROOT_DIR/taix-notify-macos/make-app.sh" "$TOOLS_DIR"
 echo "Assembled TaixNotify.app -> TaixTools/TaixNotify.app"
 
-# TaixTools 下的可执行文件不在 .app 的 `codesign --deep` 覆盖范围内，逐个 ad-hoc 签名
-# （否则用户机器上可能因隔离属性直接拒绝执行——server/monitor/插件三类都要覆盖，
-#   所以这一步必须在插件拷进 TaixTools 之后）
+# TaixTools 下的可执行文件与 TaixNotify.app 先逐个签名，再打进设置助手的 payload
+# （server/monitor/插件三类都要覆盖，所以这一步必须在插件拷进 TaixTools 之后）
 for bin in "$TOOLS_DIR/taix-shell" "$TOOLS_DIR/taix-server" "$TOOLS_DIR/taix-monitor-macos" "$TOOLS_DIR"/plugins/*/taix-plugin-*; do
     if [ -f "$bin" ]; then
-        if codesign --force --sign - "$bin" >/dev/null 2>&1; then
-            echo "Signed (ad-hoc): $(basename "$bin")"
+        if codesign "${SIGN_ARGS[@]}" "$bin" >/dev/null 2>&1; then
+            echo "Signed (${IDENTITY}): $(basename "$bin")"
         else
             echo "WARN: codesign 失败: $bin"
         fi
     fi
 done
+if [ -d "$TOOLS_DIR/TaixNotify.app" ]; then
+    if codesign "${SIGN_ARGS[@]}" --deep "$TOOLS_DIR/TaixNotify.app" >/dev/null 2>&1; then
+        echo "Signed (${IDENTITY}): TaixNotify.app"
+    else
+        echo "WARN: codesign 失败: TaixNotify.app"
+    fi
+fi
 
+# TaixTools 内的启动/卸载脚本（高级用户排障用，安装器本体不依赖它们）
 cat > "$TOOLS_DIR/install-launchagent.sh" << 'SCRIPT'
 #!/bin/bash
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -321,20 +337,58 @@ echo "Taix has been uninstalled."
 SCRIPT
 chmod +x "$TOOLS_DIR/uninstall.sh"
 
+# 设置助手（TaixSetup.app）：LZMA 压缩 TaixTools，嵌入 Taix.app/Contents/Helpers/
+HELPER_PAYLOAD="$TEMP_DIR/helper-payload"
+mkdir -p "$HELPER_PAYLOAD"
+mv "$TOOLS_DIR" "$HELPER_PAYLOAD/TaixTools"
+IDENTITY="$IDENTITY" bash "$ROOT_DIR/taix-installer-macos/make-app.sh" "$HELPER_PAYLOAD" "$TEMP_DIR" "$VERSION"
+SETUP_APP="$TEMP_DIR/TaixSetup.app"
+if [ ! -d "$SETUP_APP" ]; then
+    echo "ERROR: 设置助手未生成：$SETUP_APP" >&2
+    exit 1
+fi
+mkdir -p "$APP_BUNDLE/Contents/Helpers" "$APP_BUNDLE/Contents/Resources"
+cp -R "$SETUP_APP" "$APP_BUNDLE/Contents/Helpers/TaixSetup.app"
+printf '%s' "$VERSION" > "$APP_BUNDLE/Contents/Resources/SetupVersion.txt"
+
+# 外层 Taix.app 最后签名（内部包含已签名的 TaixSetup.app 与 payload）
+echo "Signing Taix.app (${IDENTITY})..."
+codesign "${SIGN_ARGS[@]}" --deep "$APP_BUNDLE"
+if ! codesign --verify --deep --strict "$APP_BUNDLE" >/dev/null 2>&1; then
+    echo "WARN: codesign --verify 未通过：$APP_BUNDLE" >&2
+fi
+
+if [ -n "${NOTARY_PROFILE:-}" ] && [ "$IDENTITY" != "-" ]; then
+    echo "[notarize] Submitting Taix.app..."
+    ditto -c -k --keepParent "$APP_BUNDLE" "$TEMP_DIR/notarize-taix.zip"
+    xcrun notarytool submit "$TEMP_DIR/notarize-taix.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP_BUNDLE"
+fi
+
 echo "[6/6] Creating DMG..."
 
-DMG_TEMP="$TEMP_DIR/dmg-temp"
-mkdir -p "$DMG_TEMP"
+DMG_STAGE="$TEMP_DIR/dmg-stage"
+mkdir -p "$DMG_STAGE"
 
 AOT_SIZE=$(ls -lh "$MACOS_DIR/Taix" | awk '{print $5}')
 
-mv "$APP_BUNDLE" "$DMG_TEMP/"
-mv "$TOOLS_DIR" "$DMG_TEMP/"
-ln -s /Applications "$DMG_TEMP/Applications"
+# 经典 macOS 拖拽安装：Taix.app + Applications 软链
+cp -R "$APP_BUNDLE" "$DMG_STAGE/Taix.app"
+ln -s /Applications "$DMG_STAGE/Applications"
 
 DMG_OUTPUT="$OUTPUT_DIR/$DMG_NAME"
 mkdir -p "$OUTPUT_DIR"
-hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_TEMP" -ov -format UDZO "$DMG_OUTPUT"
+# ULMO（LZMA）压缩整个镜像：把 Taix.app 里的客户端二进制也一起压小（macOS 10.15+ 可挂载）
+if ! hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format ULMO "$DMG_OUTPUT" >/dev/null 2>&1; then
+    echo "WARN: ULMO 压缩失败，回退 UDZO" >&2
+    hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUTPUT" >/dev/null
+fi
+
+if [ -n "${NOTARY_PROFILE:-}" ] && [ "$IDENTITY" != "-" ]; then
+    echo "[notarize] Submitting DMG..."
+    xcrun notarytool submit "$DMG_OUTPUT" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG_OUTPUT"
+fi
 
 DMG_SIZE=$(ls -lh "$DMG_OUTPUT" | awk '{print $5}')
 
