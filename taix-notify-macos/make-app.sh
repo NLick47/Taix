@@ -11,13 +11,14 @@ OUT_DIR="${1:?用法: make-app.sh <输出目录>}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 cd "$ROOT/taix-notify-macos"
-swift build -c release 2>&1 | tail -1
+swift build -c release -Xswiftc -Osize -Xlinker -dead_strip 2>&1 | tail -1
 
 APP="$OUT_DIR/TaixNotify.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp .build/release/TaixNotify "$APP/Contents/MacOS/TaixNotify"
+strip "$APP/Contents/MacOS/TaixNotify" 2>/dev/null || true
 
 # 图标：使用产品图标（taix.icns）。宿主 App 是各插件共用的单图标（macOS 限制），
 # 插件图标不进通知（避免双图标）；taix.icns 缺失时才从插件 PNG 应急生成

@@ -1,3 +1,5 @@
+cargo-features = ["panic-immediate-abort"]
+
 [package]
 name = "taix-shell"
 version = "0.1.0"
@@ -8,7 +10,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+panic = "immediate-abort"
 
 [profile.release.package."*"]
 opt-level = "z"

@@ -29,7 +29,7 @@ RESOURCES="$APP/Contents/Resources"
 MACOS="$APP/Contents/MacOS"
 
 echo "[setup] 构建 SwiftUI 设置助手..."
-swift build -c release --package-path "$PROJECT_DIR" 2>&1 | tail -3
+swift build -c release --package-path "$PROJECT_DIR" -Xswiftc -Osize -Xlinker -dead_strip 2>&1 | tail -3
 BIN_PATH="$(swift build -c release --show-bin-path --package-path "$PROJECT_DIR")/TaixSetup"
 if [ ! -f "$BIN_PATH" ]; then
     echo "ERROR: 未找到编译产物：$BIN_PATH" >&2
@@ -41,6 +41,7 @@ mkdir -p "$MACOS" "$RESOURCES"
 
 cp "$BIN_PATH" "$MACOS/TaixSetup"
 chmod 755 "$MACOS/TaixSetup"
+strip "$MACOS/TaixSetup" 2>/dev/null || true
 
 ICON_SRC="$ROOT_DIR/taix-shell/resources/icons/taix.icns"
 if [ -f "$ICON_SRC" ]; then

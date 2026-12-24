@@ -35,15 +35,18 @@ build_frontend "$ROOT/taix-plugins/reminder/ui" "reminder 插件配置页"
 
 say "Rust：target $TARGET"
 rustup target add "$TARGET" >/dev/null 2>&1 || true
-for crate in taix-server taix-shell taix-plugins/reminder; do
+for crate in taix-server taix-plugins/reminder; do
     echo "-- $crate"
     (cd "$ROOT/$crate" && cargo build --release --target "$TARGET")
 done
 
+echo "-- taix-shell（nightly build-std panic-immediate-abort）"
+(cd "$ROOT/taix-shell" && cargo +nightly -Z build-std=std,panic_abort build --release --target "$TARGET")
+
 say "Swift：taix-monitor-macos"
-if ! (cd "$ROOT/taix-monitor-macos" && swift build -c release --arch arm64); then
+if ! (cd "$ROOT/taix-monitor-macos" && swift build -c release --arch arm64 -Xswiftc -Osize -Xlinker -dead_strip); then
     echo "SwiftPM 沙箱不可用，改用 --disable-sandbox 重试"
-    (cd "$ROOT/taix-monitor-macos" && swift build -c release --arch arm64 --disable-sandbox)
+    (cd "$ROOT/taix-monitor-macos" && swift build -c release --arch arm64 -Xswiftc -Osize -Xlinker -dead_strip --disable-sandbox)
 fi
 MONITOR_BIN="$ROOT/taix-monitor-macos/.build/release/taix-monitor"
 [ -f "$MONITOR_BIN" ] || die "Swift 产物缺失：$MONITOR_BIN"

@@ -47,11 +47,11 @@ mkdir -p "$TEMP_DIR"
 if [ -z "$TARGET_DIR" ]; then
     echo "[1/6] Building taix-shell..."
     cd "$ROOT_DIR/taix-shell"
-    cargo build --release 2>&1 | tail -3
+    cargo +nightly -Z build-std=std,panic_abort build --release 2>&1 | tail -3
 
     echo "[2/6] Building taix-monitor-macos..."
     cd "$ROOT_DIR/taix-monitor-macos"
-    swift build -c release 2>&1 | tail -3
+    swift build -c release -Xswiftc -Osize -Xlinker -dead_strip 2>&1 | tail -3
 
     echo "[3/6] Building taix-server..."
     cd "$ROOT_DIR/taix-server"
@@ -66,6 +66,11 @@ echo "[4/6] Publishing Taix.Client (AOT)..."
 cd "$ROOT_DIR/Taix.Client"
 dotnet publish -c Release -r osx-arm64 --self-contained true \
   -p:PublishAot=true -p:StripSymbols=true \
+  -p:DebugType=None -p:DebugSymbols=false \
+  -p:IlcGenerateStackTraceData=false \
+  -p:DebuggerSupport=false -p:StartupHookSupport=false -p:StackTraceSupport=false \
+  -p:EventSourceSupport=false -p:MetricsSupport=false \
+  -p:UseSystemResourceKeys=true -p:Http3Support=false \
   -p:Version="$VERSION" \
   -p:AssemblyTitle="$APP_NAME" \
   -p:Product="$APP_NAME" \
@@ -84,8 +89,25 @@ mkdir -p "$RESOURCES_DIR"
 cp "$TEMP_DIR/client-publish/Taix" "$MACOS_DIR/Taix"
 chmod +x "$MACOS_DIR/Taix"
 
+LIPO_ARCH="$(uname -m)"
+if [ -n "$TARGET_DIR" ]; then
+    case "$TARGET_DIR" in
+        aarch64-apple-darwin) LIPO_ARCH="arm64" ;;
+        x86_64-apple-darwin) LIPO_ARCH="x86_64" ;;
+    esac
+fi
 if ls "$TEMP_DIR/client-publish"/*.dylib 1> /dev/null 2>&1; then
-    cp "$TEMP_DIR/client-publish"/*.dylib "$MACOS_DIR/"
+    for dylib in "$TEMP_DIR/client-publish"/*.dylib; do
+        cp "$dylib" "$MACOS_DIR/"
+        target="$MACOS_DIR/$(basename "$dylib")"
+        if lipo -archs "$target" 2>/dev/null | grep -qw "$LIPO_ARCH"; then
+            if lipo -info "$target" 2>/dev/null | grep -q "Architectures in the fat file"; then
+                lipo -thin "$LIPO_ARCH" "$target" -output "$target.thin"
+                mv "$target.thin" "$target"
+            fi
+        fi
+        strip -x "$target" 2>/dev/null || true
+    done
 fi
 
 cat > "$CONTENTS_DIR/Info.plist" << EOF
@@ -137,6 +159,7 @@ chmod +x "$TOOLS_DIR/taix-shell"
 # Swift build output is always in .build/release regardless of --arch
 cp "$ROOT_DIR/taix-monitor-macos/.build/release/taix-monitor" "$TOOLS_DIR/taix-monitor-macos"
 chmod +x "$TOOLS_DIR/taix-monitor-macos"
+strip "$TOOLS_DIR/taix-monitor-macos" 2>/dev/null || true
 
 if [ -n "$TARGET_DIR" ]; then
     cp "$ROOT_DIR/taix-server/target/$TARGET_DIR/release/taix-server" "$TOOLS_DIR/"
