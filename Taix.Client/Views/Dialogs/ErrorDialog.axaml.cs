@@ -9,16 +9,22 @@ namespace Taix.Client.Views.Dialogs;
 
 public partial class ErrorDialog : Window
 {
-    public ErrorDialog()
+    private readonly string? _logFilePath;
+
+    public ErrorDialog() : this(null)
+    {
+    }
+
+    public ErrorDialog(string? logFilePath)
     {
         InitializeComponent();
+        _logFilePath = logFilePath;
     }
 
     private void LogHyperlinkClick(object sender, RoutedEventArgs e)
     {
-        var loggerName = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-            "Log", DateTime.Now.ToString("yyyy-MM-dd") + ".log");
-        if (File.Exists(loggerName)) PlatformHelper.OpenFileInExplorer(loggerName);
+        if (!string.IsNullOrEmpty(_logFilePath) && File.Exists(_logFilePath))
+            PlatformHelper.OpenFileInExplorer(_logFilePath);
     }
 
     private void IssuesHyperlinkClick(object sender, RoutedEventArgs e)

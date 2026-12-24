@@ -1,5 +1,5 @@
 ﻿use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -97,10 +97,6 @@ fn write_ts(w: &mut Vec<u8>, secs: u64, ms: u32) {
 }
 
 
-fn local_date() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
 struct Visitor<'a>(&'a mut Vec<u8>);
 
 impl<'a> tracing::field::Visit for Visitor<'a> {
@@ -123,83 +119,65 @@ impl<'a> tracing::field::Visit for Visitor<'a> {
     }
 }
 
+fn open_log(path: &std::path::Path, max_bytes: u64) -> Option<(std::fs::File, u64)> {
+    let mut file = OpenOptions::new().create(true).write(true).open(path).ok()?;
+    let mut size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if max_bytes > 0 && size > max_bytes && file.set_len(0).is_ok() {
+        size = 0;
+    }
+    file.seek(SeekFrom::End(0)).ok()?;
+    Some((file, size))
+}
+
 struct Writer {
     file: Option<BufWriter<std::fs::File>>,
     log_dir: PathBuf,
-    prefix: String,
-    /// 本地日期 YYYY-MM-DD，用于判断跨天
-    day: String,
     sync: bool,
     stdout: bool,
-    max_log_files: u32,
+    max_bytes: u64,
+    size: u64,
 }
 
 impl Writer {
-    fn new(name: &str, dir: &std::path::Path, sync: bool, stdout: bool, max_log_files: u32) -> Self {
-        let day = local_date();
-        let path = dir.join(format!("{name}.{day}.log"));
-
-        let file = std::fs::create_dir_all(dir)
+    fn new(name: &str, dir: &std::path::Path, sync: bool, stdout: bool, max_bytes: u64) -> Self {
+        let path = dir.join(format!("{name}.log"));
+        let opened = fs::create_dir_all(dir)
             .ok()
-            .and_then(|_| OpenOptions::new().create(true).append(true).open(&path).ok())
-            .map(BufWriter::new);
-        if file.is_none() {
-            eprintln!(
-                "[taix-logging] 日志不落盘（{} 不可写），仅输出到标准流",
-                path.display()
-            );
-        }
-
-        let w = Writer {
-            file, log_dir: dir.to_owned(),
-            prefix: name.to_owned(), day, sync, stdout, max_log_files,
+            .and_then(|_| open_log(&path, max_bytes));
+        let (file, size) = match opened {
+            Some((f, size)) => (Some(BufWriter::new(f)), size),
+            None => {
+                eprintln!(
+                    "[taix-logging] 日志不落盘（{} 不可写），仅输出到标准流",
+                    path.display()
+                );
+                (None, 0)
+            }
         };
-        if max_log_files > 0 { w.cleanup(); }
-        w
-    }
-    fn rotate(&mut self, today: &str) {
-        if today != self.day {
-            self.day = today.to_owned();
-            let path = self.log_dir.join(format!("{}.{}.log", self.prefix, today));
-            self.file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .ok()
-                .map(BufWriter::new);
-            if self.max_log_files > 0 { self.cleanup(); }
+        Writer {
+            file, log_dir: dir.to_owned(), sync, stdout, max_bytes, size,
         }
     }
-    fn cleanup(&self) {
-        let max = self.max_log_files as usize;
-        let prefix = format!("{}.", self.prefix);
-        let suffix = ".log";
-        let mut files: Vec<(u64, PathBuf)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&self.log_dir) {
-            for e in entries.flatten() {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(&prefix) && name.ends_with(suffix) {
-                    let date_part = &name[prefix.len()..name.len() - suffix.len()];
-                    // YYYY-MM-DD → 10 chars
-                    if date_part.len() == 10 {
-                        if let (Ok(y), Ok(mo), Ok(d)) = (
-                            date_part[..4].parse::<u64>(),
-                            date_part[5..7].parse::<u64>(),
-                            date_part[8..10].parse::<u64>(),
-                        ) {
-                            if mo >= 1 && mo <= 12 && d >= 1 && d <= 31 {
-                                files.push((y * 10000 + mo * 100 + d, e.path()));
-                            }
-                        }
-                    }
+    fn write(&mut self, buf: &[u8]) {
+        if let Some(f) = self.file.as_mut() {
+            if self.max_bytes > 0
+                && self.size > 0
+                && self.size.saturating_add(buf.len() as u64) > self.max_bytes
+            {
+                let _ = f.flush();
+                let file = f.get_mut();
+                if file.set_len(0).is_ok() {
+                    let _ = file.seek(SeekFrom::Start(0));
+                    self.size = 0;
                 }
             }
+            if f.write_all(buf).is_ok() {
+                self.size += buf.len() as u64;
+                if self.sync { let _ = f.flush(); }
+            }
         }
-        if files.len() <= max { return; }
-        files.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
-        for (_, path) in &files[max..] {
-            let _ = fs::remove_file(path);
+        if self.stdout {
+            let _ = std::io::stdout().lock().write_all(buf);
         }
     }
 }
@@ -256,8 +234,6 @@ impl tracing::Subscriber for Sub {
         let w = &mut *guard;
         let meta = ev.metadata();
         let (s, ms) = now();
-        let ds = local_date();
-        w.rotate(&ds);
         Buf::with(|buf| {
             write_ts(buf, s, ms);
             let _ = write!(buf, " {} {}: {}:{}",
@@ -265,13 +241,7 @@ impl tracing::Subscriber for Sub {
                            meta.target(), meta.file().unwrap_or("?"), meta.line().unwrap_or(0));
             { let mut v = Visitor(buf); ev.record(&mut v); }
             buf.push(b'\n');
-            if let Some(f) = w.file.as_mut() {
-                let _ = f.write_all(buf);
-                if w.sync { let _ = f.flush(); }
-            }
-            if w.stdout {
-                let _ = std::io::stdout().lock().write_all(buf);
-            }
+            w.write(buf);
         });
     }
 }
@@ -337,23 +307,40 @@ pub fn active_log_dir() -> Option<PathBuf> {
         .map(|g| g.log_dir.clone())
 }
 
-pub fn init(name: &str, default_filter: &str, panic_mode: PanicMode, max_log_files: u32) -> LoggingGuard {
+pub fn init(name: &str, default_filter: &str, panic_mode: PanicMode, max_log_bytes: u64) -> LoggingGuard {
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| default_filter.to_owned());
     let rules = parse_rules(&filter);
 
     let sync = matches!(panic_mode, PanicMode::SyncFile);
     let stdout = cfg!(debug_assertions) || sync;
     let log_dir = log_dir();
-    let writer = Writer::new(name, &log_dir, sync, stdout, max_log_files);
+    let writer = Writer::new(name, &log_dir, sync, stdout, max_log_bytes);
     let _ = LOGGER.set(Mutex::new(writer));
     let _ = tracing::subscriber::set_global_default(Sub { rules, next_id: std::sync::atomic::AtomicU64::new(1) });
 
-    install_panic_hook(name, &log_dir, panic_mode);
+    install_panic_hook(name, &log_dir, panic_mode, max_log_bytes);
     LoggingGuard
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn install_panic_hook(name: &str, log_dir: &std::path::Path, mode: PanicMode) {
+    #[test]
+    fn truncates_when_exceeding_limit() {
+        let dir = std::env::temp_dir().join(format!("taix-logging-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut w = Writer::new("test", &dir, true, false, 40);
+        w.write(b"1234567890123456789012345678901234567890");
+        assert_eq!(fs::metadata(dir.join("test.log")).unwrap().len(), 40);
+        w.write(b"next\n");
+        assert_eq!(fs::read_to_string(dir.join("test.log")).unwrap(), "next\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+
+fn install_panic_hook(name: &str, log_dir: &std::path::Path, mode: PanicMode, max_log_bytes: u64) {
     let n = name.to_owned(); let d = log_dir.to_path_buf();
     match mode {
         PanicMode::LogOnly => {
@@ -373,14 +360,21 @@ fn install_panic_hook(name: &str, log_dir: &std::path::Path, mode: PanicMode) {
                     .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
                     .unwrap_or_else(|| "unknown location".to_string());
                 let (s, ms) = now();
-                let ds = local_date();
                 let buf = Buf::with(|buf| {
                     write_ts(buf, s, ms);
                     let _ = write!(buf, " ERROR {n}: PANIC at {loc}\n    payload: {payload}\n");
                     buf.clone()
                 });
-                let path = d.join(format!("{n}.{ds}.log"));
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                let path = d.join(format!("{n}.log"));
+                if let Some((mut f, size)) = open_log(&path, max_log_bytes) {
+                    if max_log_bytes > 0
+                        && size > 0
+                        && size.saturating_add(buf.len() as u64) > max_log_bytes
+                    {
+                        if f.set_len(0).is_ok() {
+                            let _ = f.seek(SeekFrom::Start(0));
+                        }
+                    }
                     let _ = f.write_all(&buf); let _ = f.flush();
                 }
                 let _ = std::io::stderr().write_all(&buf);

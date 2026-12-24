@@ -4,7 +4,7 @@ public class FileLoggerOptions
 {
     public string LogDirectory { get; set; } = "Logs";
 
-    public int MaxLogFileAgeDays { get; set; } = 30;
+    public long MaxLogFileBytes { get; set; } = 5 * 1024 * 1024;
 
     public double AutoSaveInterval { get; set; } = 1000 * 60 * 5;
 

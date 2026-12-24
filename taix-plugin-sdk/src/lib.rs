@@ -92,7 +92,7 @@ impl PluginApp {
             &format!("taix-plugin-{}", self.id),
             "info",
             taix_logging::PanicMode::SyncFile,
-            7,
+            2 * 1024 * 1024,
         );
 
         let opts = options::parse(args).context("解析启动参数失败")?;

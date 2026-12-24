@@ -21,36 +21,22 @@ async fn main() {
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap());
 
-    let log_dir = exe_dir.join("Logs");
-
     let log_filter = if cfg!(debug_assertions) {
         "taix_server=debug,tower_http=debug,taix_plugin_manifest=info"
     } else {
         "taix_server=info,tower_http=warn,taix_plugin_manifest=info"
     };
 
-    let _logging_guard =
-        taix_logging::init("taix-server", log_filter, taix_logging::PanicMode::SyncFile, 30);
+    let _logging_guard = taix_logging::init(
+        "taix-server",
+        log_filter,
+        taix_logging::PanicMode::SyncFile,
+        5 * 1024 * 1024,
+    );
 
     if let Err(e) = run(&exe_dir).await {
         tracing::error!("FATAL: {}", e);
-
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
-        let message = format!("[{}] ERROR taix_server: FATAL: {}\n", now, e);
-
-        let today = chrono::Utc::now().format("%Y-%m-%d");
-        let log_path = log_dir.join(format!("taix-server.{}.log", today));
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-        {
-            use std::io::Write;
-            let _ = file.write_all(message.as_bytes());
-            let _ = file.flush();
-        }
-
-        eprintln!("{}", message);
+        eprintln!("FATAL: {}", e);
     }
 }
 

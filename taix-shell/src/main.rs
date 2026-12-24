@@ -100,7 +100,7 @@ fn init_logging() -> Option<taix_logging::LoggingGuard> {
         "taix-shell",
         "taix_shell=info,taix_plugin_manifest=info",
         taix_logging::PanicMode::SyncFile,
-        7,
+        2 * 1024 * 1024,
     ))
 }
 

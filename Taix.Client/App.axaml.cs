@@ -206,7 +206,7 @@ public class App : Application
     {
         _fileLogger = new FileLogger(options =>
         {
-            options.MaxLogFileAgeDays = 30;
+            options.MaxLogFileBytes = 5 * 1024 * 1024;
             options.SaveThreshold = 100;
             options.AutoSaveInterval = 1000 * 60 * 10;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
@@ -225,7 +225,7 @@ public class App : Application
             Logger.Error("[Program crash] " + e.Exception.Message, e.Exception);
             Logger.Error("Stack trace", e.Exception);
             Logger.Flush();
-            new Views.Dialogs.ErrorDialog().Show();
+            new Views.Dialogs.ErrorDialog(_fileLogger?.LogFilePath).Show();
             e.Handled = true;
         };
 
