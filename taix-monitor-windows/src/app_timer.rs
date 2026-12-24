@@ -4,7 +4,7 @@ use crate::win32::get_tick_ms;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CHECKPOINT_INTERVAL_MS: u64 = 10_000;
+const CHECKPOINT_INTERVAL_MS: u64 = 60_000;
 
 enum FlushKind {
     Periodic,
