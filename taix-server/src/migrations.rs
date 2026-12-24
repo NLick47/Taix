@@ -127,7 +127,6 @@ CREATE INDEX IF NOT EXISTS idx_appmodels_categoryid ON AppModels(CategoryID);
 CREATE INDEX IF NOT EXISTS idx_websitemodels_domain ON WebSiteModels(Domain);
 CREATE INDEX IF NOT EXISTS idx_websitemodels_categoryid ON WebSiteModels(CategoryID);
 CREATE INDEX IF NOT EXISTS idx_weburlmodels_url ON WebUrlModels(Url);
-CREATE INDEX IF NOT EXISTS idx_webbrowselog_logtime_siteid ON WebBrowseLogModels(LogTime, SiteId);
 "#;
 
 const DATA_FIXES_SQL: &str = r#"
@@ -141,37 +140,13 @@ UPDATE WebUrlModels SET IconFile = 'WebFavicons' || char(92) || IconFile WHERE I
 UPDATE AppModels SET IconFile = SUBSTR(IconFile, INSTR(IconFile, 'AppIcons' || char(92))) WHERE IconFile LIKE '%' || char(92) || 'AppIcons' || char(92) || '%';
 "#;
 
-const INDEXES_SQL: &str = r#"
-DROP INDEX IF EXISTS idx_dailylog_date_appid;
-DELETE FROM DailyLogModels WHERE EXISTS (
-    SELECT 1 FROM DailyLogModels AS d2
-    WHERE d2.Date = DailyLogModels.Date
-    AND d2.AppModelID = DailyLogModels.AppModelID
-    AND d2.ID < DailyLogModels.ID
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_dailylog_date_appid ON DailyLogModels(Date, AppModelID);
-
-DROP INDEX IF EXISTS idx_hourslog_appid_datetime;
-DELETE FROM HoursLogModels WHERE EXISTS (
-    SELECT 1 FROM HoursLogModels AS h2
-    WHERE h2.DataTime = HoursLogModels.DataTime
-    AND h2.AppModelID = HoursLogModels.AppModelID
-    AND h2.ID < HoursLogModels.ID
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_hourslog_appid_datetime ON HoursLogModels(AppModelID, DataTime);
-
-DELETE FROM WebBrowseLogModels WHERE EXISTS (
-    SELECT 1 FROM WebBrowseLogModels AS w2
-    WHERE w2.LogTime = WebBrowseLogModels.LogTime
-    AND w2.UrlId = WebBrowseLogModels.UrlId
-    AND w2.ID < WebBrowseLogModels.ID
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_webbrowselog_logtime_urlid ON WebBrowseLogModels(LogTime, UrlId);
-"#;
-
 const PERF_INDEXES_SQL: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dailylog_date_appid ON DailyLogModels(Date, AppModelID);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hourslog_appid_datetime ON HoursLogModels(AppModelID, DataTime);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_webbrowselog_logtime_urlid ON WebBrowseLogModels(LogTime, UrlId);
 CREATE INDEX IF NOT EXISTS idx_hourslog_datetime ON HoursLogModels(DataTime);
 CREATE INDEX IF NOT EXISTS idx_webbrowselog_siteid ON WebBrowseLogModels(SiteId);
+CREATE INDEX IF NOT EXISTS idx_webbrowselog_logtime_siteid ON WebBrowseLogModels(LogTime, SiteId);
 ANALYZE;
 "#;
 
@@ -233,17 +208,38 @@ pub(crate) async fn run(pool: &SqlitePool, tz_id: &str) -> anyhow::Result<()> {
     }
 
     if !is_done(&mut tx, "indexes").await? {
-        execute_batch(&mut tx, INDEXES_SQL).await.context("索引重建")?;
+        run_indexes_step(&mut tx).await.context("索引重建")?;
         mark_done(&mut tx, "indexes").await?;
     }
 
     if !is_done(&mut tx, "utc_hourslog").await? {
+        execute_logged(&mut tx, "utc_hourslog: 移除旧索引", "DROP INDEX IF EXISTS idx_hourslog_appid_datetime").await?;
         convert_local_to_utc(&mut tx, "HoursLogModels", "DataTime", "ID", tz_id).await?;
+        execute_logged(
+            &mut tx,
+            "utc_hourslog: 重建唯一索引",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_hourslog_appid_datetime ON HoursLogModels(AppModelID, DataTime)",
+        )
+        .await?;
         mark_done(&mut tx, "utc_hourslog").await?;
     }
 
     if !is_done(&mut tx, "utc_webbrowse").await? {
+        execute_logged(&mut tx, "utc_webbrowse: 移除旧索引", "DROP INDEX IF EXISTS idx_webbrowselog_logtime_siteid").await?;
+        execute_logged(&mut tx, "utc_webbrowse: 移除旧唯一索引", "DROP INDEX IF EXISTS idx_webbrowselog_logtime_urlid").await?;
         convert_local_to_utc(&mut tx, "WebBrowseLogModels", "LogTime", "ID", tz_id).await?;
+        execute_logged(
+            &mut tx,
+            "utc_webbrowse: 重建索引 idx_webbrowselog_logtime_siteid",
+            "CREATE INDEX IF NOT EXISTS idx_webbrowselog_logtime_siteid ON WebBrowseLogModels(LogTime, SiteId)",
+        )
+        .await?;
+        execute_logged(
+            &mut tx,
+            "utc_webbrowse: 重建唯一索引 idx_webbrowselog_logtime_urlid",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_webbrowselog_logtime_urlid ON WebBrowseLogModels(LogTime, UrlId)",
+        )
+        .await?;
         mark_done(&mut tx, "utc_webbrowse").await?;
     }
 
@@ -254,14 +250,19 @@ pub(crate) async fn run(pool: &SqlitePool, tz_id: &str) -> anyhow::Result<()> {
 
     // DailyLogModels.Date 在 C# 时代为本地日期，直接按 00:00 转 UTC 会导致日期错位
     // 此处改为基于 HoursLogModels（已转为 UTC）按 UTC 日期重新聚合重建
-    if !is_done(&mut tx, "utc_daily").await? {
+    let rebuilt_utc_daily = if !is_done(&mut tx, "utc_daily").await? {
         rebuild_daily_log_from_hours(&mut tx).await?;
         mark_done(&mut tx, "utc_daily").await?;
-    }
+        true
+    } else {
+        false
+    };
 
     // 对已经执行过旧版 utc_daily 的数据库进行修复，重新从 HoursLog 重建
     if !is_done(&mut tx, "utc_daily_rebuild").await? {
-        rebuild_daily_log_from_hours(&mut tx).await?;
+        if !rebuilt_utc_daily {
+            rebuild_daily_log_from_hours(&mut tx).await?;
+        }
         mark_done(&mut tx, "utc_daily_rebuild").await?;
     }
 
@@ -543,6 +544,66 @@ async fn execute_batch(
     Ok(())
 }
 
+async fn execute_logged(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    label: &str,
+    sql: &str,
+) -> anyhow::Result<u64> {
+    let started = std::time::Instant::now();
+    let result = sqlx::query(sql)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("SQL 执行失败: {}", sql))?;
+    info!(
+        "迁移 indexes/索引: {} 完成，影响 {} 行，耗时 {} ms",
+        label,
+        result.rows_affected(),
+        started.elapsed().as_millis()
+    );
+    Ok(result.rows_affected())
+}
+
+async fn run_indexes_step(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> anyhow::Result<()> {
+    execute_logged(
+        tx,
+        "去重 DailyLogModels",
+        "DELETE FROM DailyLogModels \
+         WHERE Date IS NOT NULL AND AppModelID IS NOT NULL \
+         AND ID NOT IN (SELECT MIN(ID) FROM DailyLogModels GROUP BY Date, AppModelID)",
+    )
+    .await?;
+    execute_logged(tx, "删除旧索引 idx_dailylog_date_appid", "DROP INDEX IF EXISTS idx_dailylog_date_appid").await?;
+    execute_logged(
+        tx,
+        "创建唯一索引 idx_dailylog_date_appid",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_dailylog_date_appid ON DailyLogModels(Date, AppModelID)",
+    )
+    .await?;
+
+    execute_logged(
+        tx,
+        "去重 HoursLogModels",
+        "DELETE FROM HoursLogModels \
+         WHERE AppModelID IS NOT NULL AND DataTime IS NOT NULL \
+         AND ID NOT IN (SELECT MIN(ID) FROM HoursLogModels GROUP BY AppModelID, DataTime)",
+    )
+    .await?;
+    execute_logged(tx, "删除旧索引 idx_hourslog_appid_datetime", "DROP INDEX IF EXISTS idx_hourslog_appid_datetime").await?;
+
+    execute_logged(
+        tx,
+        "去重 WebBrowseLogModels",
+        "DELETE FROM WebBrowseLogModels \
+         WHERE LogTime IS NOT NULL AND UrlId IS NOT NULL \
+         AND ID NOT IN (SELECT MIN(ID) FROM WebBrowseLogModels NOT INDEXED GROUP BY LogTime, UrlId)",
+    )
+    .await?;
+
+    Ok(())
+}
+
 async fn add_column_if_missing(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     table: &str,
@@ -590,7 +651,6 @@ async fn rename_column_if_exists(
 }
 
 /// 将本地时间字符串（2025-06-04 21:00:00）转为 UTC RFC 3339（2025-06-04T13:00:00+00:00）
-/// 按 ID 分批处理，每批 1000 条，已含 T 的行自动跳过
 async fn convert_local_to_utc(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     table: &str,
@@ -621,16 +681,24 @@ async fn convert_local_to_utc(
 
     info!("转换表 {}.{}（{} 条记录）...", table, column, total);
 
-    let batch_size = constants::MIGRATION_BATCH_SIZE;
-    let mut converted = 0;
+    sqlx::query("DROP TABLE IF EXISTS temp._taix_tz_convert").execute(&mut **tx).await?;
+    sqlx::query("CREATE TEMP TABLE _taix_tz_convert (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+        .execute(&mut **tx)
+        .await?;
+
+    let batch_size = constants::MIGRATION_BATCH_SIZE as i64;
+    let mut converted: i64 = 0;
     let mut last_id = 0i64;
+    let mut cache: HashMap<String, Option<String>> = HashMap::new();
+    let started = std::time::Instant::now();
 
     loop {
         let rows: Vec<(i64, String)> = sqlx::query_as(&format!(
-            "SELECT {}, {} FROM {} WHERE {} > ? AND {} NOT LIKE '%T%' ORDER BY {} LIMIT {}",
-            id_column, column, table, id_column, column, id_column, batch_size
+            "SELECT {}, {} FROM {} WHERE {} > ? AND {} NOT LIKE '%T%' ORDER BY {} LIMIT ?",
+            id_column, column, table, id_column, column, id_column
         ))
         .bind(last_id)
+        .bind(batch_size)
         .fetch_all(&mut **tx)
         .await?;
 
@@ -638,15 +706,25 @@ async fn convert_local_to_utc(
             break;
         }
 
-        let batch_count = rows.len();
+        let batch_count = rows.len() as i64;
+        let mut updates: Vec<(i64, String)> = Vec::with_capacity(rows.len());
+
         for (id, time_str) in rows {
+            last_id = id;
+            if let Some(cached) = cache.get(&time_str) {
+                if let Some(utc_str) = cached {
+                    updates.push((id, utc_str.clone()));
+                }
+                continue;
+            }
+
             let naive = match chrono::NaiveDateTime::parse_from_str(&time_str, "%Y-%m-%d %H:%M:%S")
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(&time_str, "%Y-%m-%d %H:%M:%S%.f"))
             {
                 Ok(dt) => dt,
                 Err(e) => {
                     warn!("表 {} 行 {} 时间 '{}' 解析失败: {}，跳过", table, id, time_str, e);
-                    last_id = id;
+                    cache.insert(time_str, None);
                     continue;
                 }
             };
@@ -672,23 +750,54 @@ async fn convert_local_to_utc(
                 }
             };
 
-            sqlx::query(&format!(
-                "UPDATE {} SET {} = ? WHERE {} = ?",
-                table, column, id_column
-            ))
-            .bind(&utc_str)
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
+            cache.insert(time_str, Some(utc_str.clone()));
+            updates.push((id, utc_str));
+        }
 
-            last_id = id;
+        if !updates.is_empty() {
+            let placeholders = vec!["(?, ?)"; updates.len()].join(", ");
+            let insert_sql = format!(
+                "INSERT INTO _taix_tz_convert (id, val) VALUES {placeholders}"
+            );
+            let mut query = sqlx::query(&insert_sql);
+            for (id, utc_str) in &updates {
+                query = query.bind(*id).bind(utc_str);
+            }
+            query
+                .execute(&mut **tx)
+                .await
+                .context("写入时间转换临时表失败")?;
         }
 
         converted += batch_count;
         info!("表 {} 已处理 {} / {} 条", table, converted, total);
     }
 
-    info!("表 {} 转换完成: {} 条", table, converted);
+    let update_started = std::time::Instant::now();
+    let result = sqlx::query(&format!(
+        "UPDATE {} SET {} = _taix_tz_convert.val \
+         FROM _taix_tz_convert \
+         WHERE {}.{} = _taix_tz_convert.id",
+        table, column, table, id_column
+    ))
+    .execute(&mut **tx)
+    .await
+    .context("批量写入 UTC 时间失败")?;
+    let updated = result.rows_affected();
+    info!(
+        "表 {} 批量更新 {} 行耗时 {} ms",
+        table,
+        updated,
+        update_started.elapsed().as_millis()
+    );
+
+    sqlx::query("DROP TABLE IF EXISTS temp._taix_tz_convert").execute(&mut **tx).await?;
+    info!(
+        "表 {} 转换完成: {} 条，总耗时 {} ms",
+        table,
+        converted,
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
