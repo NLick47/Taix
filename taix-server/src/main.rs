@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -164,14 +165,26 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
     });
 
     let shutdown_plugins = plugin_state.clone();
-    let graceful = http_server.with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        // 通知 SSE 长连接主动结束，避免 graceful shutdown 等待无限流
-        shutdown_plugins.request_shutdown();
-    });
-    match tokio::time::timeout(std::time::Duration::from_secs(5), graceful).await {
-        Ok(result) => result?,
-        Err(_) => tracing::warn!("HTTP graceful shutdown timed out; forcing stop"),
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let graceful = http_server
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+            shutdown_plugins.request_shutdown();
+        })
+        .into_future();
+    tokio::pin!(graceful);
+
+    tokio::select! {
+        result = &mut graceful => {
+            result?;
+        }
+        _ = shutdown_signal() => {
+            let _ = shutdown_tx.send(());
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut graceful).await {
+                Ok(result) => result?,
+                Err(_) => tracing::warn!("HTTP graceful shutdown timed out; forcing stop"),
+            }
+        }
     }
 
     tracing::info!("HTTP server stopped; shutting down database writer");
