@@ -2,7 +2,6 @@ use crate::models::WindowInfo;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use tracing::{debug, error};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,

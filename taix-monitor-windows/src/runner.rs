@@ -5,7 +5,6 @@ use crate::app_timer::ActiveSession;
 use crate::models::{MonitorConfig, MonitorMessage, SessionCheckpoint, SleepStatus};
 use crate::transport::queue::MessageQueue;
 use crate::win32::audio::AudioMonitor;
-use tracing::{error, info, warn};
 
 pub fn run(
     data_dir: Option<PathBuf>,

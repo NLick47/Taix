@@ -1,5 +1,4 @@
 use std::path::Path;
-use tracing::debug;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};

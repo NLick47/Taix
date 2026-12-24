@@ -4,7 +4,6 @@ use crate::win32::gamepad::GamepadState;
 use crate::win32::get_system_idle_time;
 use crate::win32::power_watcher::{PowerEvent, PowerWatcher};
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
 
 /// 恢复后判定用户活跃的 idle 阈值
 const RESUME_IDLE_THRESHOLD: Duration = Duration::from_secs(30);

@@ -3,7 +3,6 @@ use crate::transport::queue::MessageQueue;
 use crate::win32::get_tick_ms;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{info, warn};
 
 const CHECKPOINT_INTERVAL_MS: u64 = 10_000;
 

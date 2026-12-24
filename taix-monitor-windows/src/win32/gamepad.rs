@@ -1,5 +1,4 @@
 use std::time::{Duration, Instant};
-use tracing::debug;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::w;
 

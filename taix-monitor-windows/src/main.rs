@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use taix_logging::{init, PanicMode};
-
+#[macro_use]
+mod logging;
 mod app_manager;
 mod app_timer;
 mod models;
@@ -72,9 +72,6 @@ fn print_usage(program: &str) {
 }
 
 fn main() {
-    let log_filter = if cfg!(debug_assertions) { "debug" } else { "info" };
-    let _guard = init("taix-monitor", log_filter, PanicMode::SyncFile, 30);
-
     let args: Vec<String> = std::env::args().collect();
     let program = args.get(0).map(|s| s.as_str()).unwrap_or("taix-monitor-windows.exe");
 

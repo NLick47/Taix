@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
 
 const MAX_QUEUED: usize = 2048;
 const PENDING_TTL: Duration = Duration::from_secs(300);

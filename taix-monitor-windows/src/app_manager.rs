@@ -11,7 +11,6 @@ use windows::Win32::Foundation::HWND;
 
 use crate::win32::process::{get_file_description, get_process_exe_path, get_process_name};
 use crate::win32::window::{enum_child_windows, extract_icon_to_png, get_window_class_name, get_window_text};
-use tracing::{debug, error, info, warn};
 
 const MAX_CACHE_SIZE: usize = 500;
 const CACHE_TTL_SECS: u64 = 86400;

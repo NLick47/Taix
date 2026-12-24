@@ -1,7 +1,6 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
 use std::thread;
-use tracing::{error, info};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, HINSTANCE, LPARAM, LRESULT, WPARAM};
