@@ -15,6 +15,7 @@ const DEDUP_RETENTION_DAYS: i64 = 7;
 const DEFAULT_SESSION_RETENTION_DAYS: i64 = 31;
 
 const CLEANUP_INTERVAL: StdDuration = StdDuration::from_secs(constants::SECS_PER_DAY as u64);
+const CLEANUP_STARTUP_DELAY: StdDuration = StdDuration::from_secs(5 * 60);
 
 pub struct AppTimerService;
 
@@ -294,56 +295,65 @@ impl AppTimerService {
     }
 
     pub async fn run_cleanup_task(writer: crate::db_writer::WriteHandle, config_service: Arc<ConfigService>) {
-        let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
+        let first_tick = tokio::time::Instant::now() + CLEANUP_STARTUP_DELAY;
+        let mut interval = tokio::time::interval_at(first_tick, CLEANUP_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        info!(
+            delay_secs = CLEANUP_STARTUP_DELAY.as_secs(),
+            interval_secs = CLEANUP_INTERVAL.as_secs(),
+            "cleanup task scheduled"
+        );
 
         loop {
             interval.tick().await;
-
-            match writer.cleanup_expired_dedup_records().await {
-                Ok(0) => {
-                    tracing::debug!("no expired AppDurationRequests records to clean up");
-                }
-                Ok(rows) => {
-                    tracing::info!(deleted_rows = rows, "cleaned up expired AppDurationRequests");
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to clean up expired AppDurationRequests");
-                }
-            }
-
-            let days = match config_service.get_or_load().await {
-                Ok(config) => config.general.data_retention_days.max(1) as i64,
-                Err(_) => DEFAULT_SESSION_RETENTION_DAYS,
-            };
-
-            match writer.cleanup_expired_sessions(days).await {
-                Ok(0) => {
-                    tracing::debug!("no expired AppSessions records to clean up");
-                }
-                Ok(rows) => {
-                    tracing::info!(deleted_rows = rows, "cleaned up expired AppSessions");
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to clean up expired AppSessions");
-                }
-            }
-
-            match writer.trim_plugin_records().await {
-                Ok(0) => {
-                    tracing::debug!("no PluginRecords beyond the per-plugin cap");
-                }
-                Ok(rows) => {
-                    tracing::info!(deleted_rows = rows, "trimmed PluginRecords beyond the per-plugin cap");
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to trim PluginRecords");
-                }
-            }
-
-            if let Err(e) = writer.optimize().await {
-                tracing::error!(error = %e, "failed to run PRAGMA optimize");
-            }
+            run_cleanup_once(&writer, &config_service).await;
         }
+    }
+}
+
+async fn run_cleanup_once(writer: &crate::db_writer::WriteHandle, config_service: &ConfigService) {
+    match writer.cleanup_expired_dedup_records().await {
+        Ok(0) => {
+            tracing::debug!("no expired AppDurationRequests records to clean up");
+        }
+        Ok(rows) => {
+            tracing::info!(deleted_rows = rows, "cleaned up expired AppDurationRequests");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to clean up expired AppDurationRequests");
+        }
+    }
+
+    let days = match config_service.get_or_load().await {
+        Ok(config) => config.general.data_retention_days.max(1) as i64,
+        Err(_) => DEFAULT_SESSION_RETENTION_DAYS,
+    };
+
+    match writer.cleanup_expired_sessions(days).await {
+        Ok(0) => {
+            tracing::debug!("no expired AppSessions records to clean up");
+        }
+        Ok(rows) => {
+            tracing::info!(deleted_rows = rows, "cleaned up expired AppSessions");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to clean up expired AppSessions");
+        }
+    }
+
+    match writer.trim_plugin_records().await {
+        Ok(0) => {
+            tracing::debug!("no PluginRecords beyond the per-plugin cap");
+        }
+        Ok(rows) => {
+            tracing::info!(deleted_rows = rows, "trimmed PluginRecords beyond the per-plugin cap");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to trim PluginRecords");
+        }
+    }
+
+    if let Err(e) = writer.optimize().await {
+        tracing::error!(error = %e, "failed to run PRAGMA optimize");
     }
 }
