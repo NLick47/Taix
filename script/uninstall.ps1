@@ -192,6 +192,38 @@ if (Test-Path $pluginIconDir) {
     }
 }
 
+$LocalAppData = [Environment]::GetFolderPath("LocalApplicationData")
+if ([string]::IsNullOrWhiteSpace($LocalAppData)) {
+    $LocalAppData = $env:LOCALAPPDATA
+}
+if (-not [string]::IsNullOrWhiteSpace($LocalAppData)) {
+    $locationFile = Join-Path $LocalAppData "Taix\install-location.txt"
+    if (Test-Path -LiteralPath $locationFile) {
+        try {
+            $recorded = [System.IO.File]::ReadAllText($locationFile).Trim()
+            $resolvedInstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+            $sameInstall = (-not [string]::IsNullOrWhiteSpace($recorded)) -and ($recorded -ieq $resolvedInstallDir)
+            if (-not $sameInstall -and -not [string]::IsNullOrWhiteSpace($recorded)) {
+                try {
+                    $recordedResolved = (Resolve-Path -LiteralPath $recorded -ErrorAction Stop).Path
+                    $sameInstall = $recordedResolved -ieq $resolvedInstallDir
+                } catch {
+                }
+            }
+            if ($sameInstall) {
+                Remove-Item -LiteralPath $locationFile -Force -ErrorAction Stop
+                Write-Host "[+] Removed install location record: $locationFile"
+                $locationDir = Split-Path -Parent $locationFile
+                if ((Test-Path -LiteralPath $locationDir) -and -not (Get-ChildItem -LiteralPath $locationDir -Force -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $locationDir -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } catch {
+            Write-Host "[-] Could not clean install location record: $_" -ForegroundColor Yellow
+        }
+    }
+}
+
 Write-Host "`n========================================" -ForegroundColor Green
 Write-Host "  Taix uninstallation complete!"          -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green

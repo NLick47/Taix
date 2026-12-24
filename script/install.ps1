@@ -160,6 +160,23 @@ if ($running) {
     Write-Host "Warning: taix-shell does not appear to be running" -ForegroundColor Yellow
 }
 
+$LocalAppData = [Environment]::GetFolderPath("LocalApplicationData")
+if ([string]::IsNullOrWhiteSpace($LocalAppData)) {
+    $LocalAppData = $env:LOCALAPPDATA
+}
+if (-not [string]::IsNullOrWhiteSpace($LocalAppData)) {
+    try {
+        $locationFile = Join-Path $LocalAppData "Taix\install-location.txt"
+        $locationDir = Split-Path -Parent $locationFile
+        New-Item -ItemType Directory -Force -Path $locationDir | Out-Null
+        $resolvedInstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+        [System.IO.File]::WriteAllText($locationFile, $resolvedInstallDir, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "[+] Recorded install location: $locationFile"
+    } catch {
+        Write-Host "[*] Failed to record install location: $_" -ForegroundColor Yellow
+    }
+}
+
 Write-Host "`n========================================" -ForegroundColor Green
 Write-Host "  Taix installation complete!"            -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green

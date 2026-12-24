@@ -1,7 +1,7 @@
 #[cfg(target_os = "windows")]
 pub mod windows;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const PROCESSES: &[&str] = &["taix-shell", "taix-server", "taix-monitor-windows", "Taix"];
 
@@ -30,6 +30,10 @@ pub fn save_install_location(install_dir: &std::path::Path) -> anyhow::Result<()
     Ok(())
 }
 
+fn has_shell_executable(dir: &Path) -> bool {
+    dir.join("taix-shell.exe").is_file()
+}
+
 /// 读取安装路径
 pub fn read_install_location() -> Option<PathBuf> {
     let location_file = install_location_file();
@@ -42,11 +46,7 @@ pub fn read_install_location() -> Option<PathBuf> {
     let path = PathBuf::from(content.trim());
 
     // 验证路径有效性
-    if path.join("taix-shell.exe").exists() {
-        Some(path)
-    } else {
-        None
-    }
+    has_shell_executable(&path).then_some(path)
 }
 
 /// 删除安装路径记录
@@ -157,39 +157,6 @@ pub fn stop_running_processes() -> Result<(), String> {
     Ok(())
 }
 
-/// 检测安装目录（优先使用记录文件，其次使用其他方式）
 pub fn detect_install_dir() -> PathBuf {
-    // 优先从安装路径记录文件读取
-    if let Some(path) = read_install_location() {
-        return path;
-    }
-
-    let default = <() as Platform>::default_install_dir();
-
-    if default.join("taix-shell.exe").exists() {
-        return default;
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(dir) = exe_path.parent() {
-            if dir.join("taix-shell.exe").exists() {
-                return dir.to_path_buf();
-            }
-        }
-    }
-
-    let common_paths = [
-        r"C:\Program Files\Taix",
-        r"C:\Program Files (x86)\Taix",
-        r"C:\Taix",
-    ];
-
-    for path in &common_paths {
-        let p = PathBuf::from(path);
-        if p.join("taix-shell.exe").exists() {
-            return p;
-        }
-    }
-
-    default
+    read_install_location().unwrap_or_else(<() as Platform>::default_install_dir)
 }
