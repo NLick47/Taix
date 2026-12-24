@@ -296,12 +296,13 @@ async fn attach_site_models(
     if ids.is_empty() {
         return Ok(());
     }
+    let cols = format!("s.Duration AS site_duration,\n{}", WEB_SITE_JOIN_COLS_SQL);
     let sql = format!(
         "SELECT {cols} FROM WebSiteModels s \
          LEFT JOIN WebSiteCategoryModels c ON s.CategoryID = c.ID \
          WHERE s.ID IN ({})",
         crate::utils::in_clause(&ids),
-        cols = WEB_SITE_JOIN_COLS_SQL
+        cols = cols
     );
     let mut q = sqlx::query_as::<_, WebSiteJoinCols>(&sql);
     for id in &ids {
