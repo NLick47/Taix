@@ -94,6 +94,9 @@
     <system:String x:Key="To">到</system:String>
     <system:String x:Key="Execute">执行</system:String>
     <system:String x:Key="OpenSource">GitHub</system:String>
+    <system:String x:Key="UninstallTaix">卸载 Taix</system:String>
+    <system:String x:Key="UninstallTaixDesc">移除后台组件、登录启动项与 Taix.app，可选择是否保留用户数据。</system:String>
+    <system:String x:Key="UninstallTaixButton">卸载 Taix…</system:String>
     <system:String x:Key="DeletedAndUnrecoverable">删除且不可恢复</system:String>
     <system:String x:Key="ExportData">导出数据</system:String>
     <system:String x:Key="Export">导出</system:String>

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using Taix.Client.Platform;
 
 namespace Taix.Client.Shared.Librarys;
 
@@ -20,7 +21,7 @@ public class FileHelper
             return _rootDirectory;
 
 #if MACOS
-        _rootDirectory = "/Applications/TaixTools";
+        _rootDirectory = PlatformPaths.MacToolsDirectory;
 #else
         _rootDirectory = AppContext.BaseDirectory;
 #endif

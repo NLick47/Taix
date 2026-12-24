@@ -1,5 +1,6 @@
 using System;
 using Avalonia;
+using Taix.Client.Platform;
 
 namespace Taix.Client;
 
@@ -8,6 +9,12 @@ internal sealed class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        // macOS 首次启动 / 版本更新：交给内嵌的 TaixSetup.app 启用或更新后台组件
+        if (MacSetupLauncher.TryHandleFirstRun(args))
+        {
+            return;
+        }
+
         BuildAvaloniaApp()
             .StartWithClassicDesktopLifetime(args);
     }

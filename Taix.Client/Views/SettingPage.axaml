@@ -310,6 +310,20 @@
                             <Border Height="1" Opacity="0.5"
                                     Background="{DynamicResource SettingPanelSpliteLineBrush}" />
 
+                            <Border x:Name="MacUninstallSection" Padding="15,14" IsVisible="False">
+                                <StackPanel Spacing="3">
+                                    <TextBlock Text="{DynamicResource UninstallTaix}" FontSize="14"
+                                               Foreground="{DynamicResource StandardTextBrush}" />
+                                    <TextBlock Text="{DynamicResource UninstallTaixDesc}" FontSize="12"
+                                               Foreground="{DynamicResource SubTextBrush}" TextWrapping="Wrap" />
+                                    <HyperlinkButton Click="OnUninstallTaixClick"
+                                                     Content="{DynamicResource UninstallTaixButton}" FontSize="12" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Height="1" Opacity="0.5"
+                                    Background="{DynamicResource SettingPanelSpliteLineBrush}" />
+
                             <!-- 开源 -->
                             <Border Padding="15,14">
                                 <StackPanel Spacing="3">

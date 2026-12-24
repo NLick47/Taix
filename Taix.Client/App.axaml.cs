@@ -10,7 +10,9 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
 using Taix.Client.Logging;
+using Taix.Client.Platform;
 using Taix.Client.Servicers;
+using Taix.Client.Servicers.Interfaces;
 using Taix.Client.Shared.Servicers.Interfaces;
 using Taix.Client.Views;
 
@@ -207,6 +209,11 @@ public class App : Application
             options.MaxLogFileAgeDays = 30;
             options.SaveThreshold = 100;
             options.AutoSaveInterval = 1000 * 60 * 10;
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                // 避免写入 .app 包内破坏代码签名
+                options.LogDirectory = PlatformPaths.MacLogsDirectory;
+            }
 #if DEBUG
             options.WriteToConsole = true;
 #endif
@@ -268,6 +275,10 @@ public class App : Application
 #if !DEBUG
         StartWakePipeServer();
 #endif
+
+        // 开机自启关闭或计划任务/LaunchAgent 被禁用时按需拉起本地后台
+        await ServiceLocator.GetService<ILocalBackendLauncher>().EnsureStartedAsync();
+
         var main = ServiceLocator.GetService<IMainServicer>();
         await main.Start();
     }

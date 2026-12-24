@@ -61,7 +61,7 @@ public class FileLogger : ILogger, IDisposable
         {
             lock (_writeLock)
             {
-                var dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, _options.LogDirectory);
+                var dir = ResolveLogDirectory();
                 Directory.CreateDirectory(dir);
 
                 var file = Path.Combine(dir, $"taix-client-{DateTime.Now:yyyy-MM-dd}.log");
@@ -114,12 +114,20 @@ public class FileLogger : ILogger, IDisposable
         }
     }
 
+    private string ResolveLogDirectory()
+    {
+        var configured = _options.LogDirectory;
+        return Path.IsPathRooted(configured)
+            ? configured
+            : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, configured);
+    }
+
     private void CleanupOldLogs()
     {
         try
         {
             _lastCleanupTime = DateTime.Now;
-            var dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, _options.LogDirectory);
+            var dir = ResolveLogDirectory();
             if (!Directory.Exists(dir))
                 return;
 

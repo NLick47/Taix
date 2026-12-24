@@ -92,6 +92,9 @@
     <system:String x:Key="To">To</system:String>
     <system:String x:Key="Execute">Execute</system:String>
     <system:String x:Key="OpenSource">GitHub</system:String>
+    <system:String x:Key="UninstallTaix">Uninstall Taix</system:String>
+    <system:String x:Key="UninstallTaixDesc">Remove background tools, the launch at login item and Taix.app, and choose whether to keep your data.</system:String>
+    <system:String x:Key="UninstallTaixButton">Uninstall Taix…</system:String>
     <system:String x:Key="DeletedAndUnrecoverable">Deleted and Unrecoverable</system:String>
     <system:String x:Key="ExportData">Export Data</system:String>
     <system:String x:Key="Export">Export</system:String>

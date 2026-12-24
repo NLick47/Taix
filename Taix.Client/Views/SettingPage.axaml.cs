@@ -3,7 +3,9 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Data;
+using Avalonia.Interactivity;
 using Avalonia.VisualTree;
+using Taix.Client.Platform;
 using Taix.Client.ViewModels;
 
 namespace Taix.Client.Views;
@@ -17,6 +19,16 @@ public partial class SettingPage : UserControl
     {
         InitializeComponent();
         DataContext = ServiceLocator.GetRequiredService<SettingPageViewModel>();
+        var macUninstallSection = this.FindControl<Border>("MacUninstallSection");
+        if (macUninstallSection != null)
+        {
+            macUninstallSection.IsVisible = PlatformHelper.IsMacOS;
+        }
+    }
+
+    private void OnUninstallTaixClick(object? sender, RoutedEventArgs e)
+    {
+        MacSetupLauncher.OpenUninstaller();
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)

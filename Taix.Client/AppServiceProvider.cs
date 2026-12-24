@@ -29,6 +29,7 @@ namespace Taix.Client;
 [Singleton(typeof(IDialogService), Factory = nameof(CreateDialogService))]
 [Singleton(typeof(IClipboardService), typeof(ClipboardService))]
 [Singleton(typeof(IProcessService), typeof(ProcessService))]
+[Singleton(typeof(ILocalBackendLauncher), typeof(LocalBackendLauncher))]
 [Singleton(typeof(IContextMenuServicer), typeof(ContextMenuServicer))]
 [Singleton(typeof(IAppEventService), typeof(AppEventService))]
 [Singleton(typeof(IAppUpdateService), typeof(AppUpdateService))]
