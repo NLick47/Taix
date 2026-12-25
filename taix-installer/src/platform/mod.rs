@@ -118,35 +118,22 @@ pub fn restore_backup(
 pub fn stop_running_processes() -> Result<(), String> {
     <() as Platform>::stop_scheduled_task(TASK_NAME);
 
+    stop_process_checked("taix-shell")?;
     for proc_name in PROCESSES {
-        if <() as Platform>::is_process_running(proc_name) {
-            <() as Platform>::stop_process(proc_name).map_err(|_| (*proc_name).to_string())?;
-        }
-    }
-    #[cfg(target_os = "windows")]
-    crate::platform::windows::stop_plugin_processes();
-
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
-    for proc_name in PROCESSES {
-        let mut retries = 0;
-        while <() as Platform>::is_process_running(proc_name) && retries < 5 {
-            <() as Platform>::stop_process(proc_name).map_err(|_| (*proc_name).to_string())?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            retries += 1;
-        }
-        if <() as Platform>::is_process_running(proc_name) {
-            return Err((*proc_name).to_string());
+        if *proc_name != "taix-shell" {
+            stop_process_checked(proc_name)?;
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        let mut retries = 0;
-        while crate::platform::windows::is_plugin_process_running() && retries < 5 {
+        crate::platform::windows::stop_plugin_processes();
+        for _ in 0..STOP_RETRY_ROUNDS {
+            if !crate::platform::windows::is_plugin_process_running() {
+                break;
+            }
+            std::thread::sleep(STOP_POLL_INTERVAL);
             crate::platform::windows::stop_plugin_processes();
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            retries += 1;
         }
         if crate::platform::windows::is_plugin_process_running() {
             return Err("taix-plugin-*".to_string());
@@ -155,6 +142,25 @@ pub fn stop_running_processes() -> Result<(), String> {
 
     <() as Platform>::stop_scheduled_task(TASK_NAME);
     Ok(())
+}
+
+const STOP_RETRY_ROUNDS: u32 = 10;
+const STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn stop_process_checked(name: &str) -> Result<(), String> {
+    let _ = <() as Platform>::stop_process(name);
+    for _ in 0..STOP_RETRY_ROUNDS {
+        if !<() as Platform>::is_process_running(name) {
+            return Ok(());
+        }
+        std::thread::sleep(STOP_POLL_INTERVAL);
+        let _ = <() as Platform>::stop_process(name);
+    }
+    if <() as Platform>::is_process_running(name) {
+        Err(name.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn detect_install_dir() -> PathBuf {
