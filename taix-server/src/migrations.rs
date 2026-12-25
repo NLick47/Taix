@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use tracing::{info, warn};
 
-pub(crate) const MIGRATION_STEPS: [&str; 20] = [
+pub(crate) const MIGRATION_STEPS: [&str; 21] = [
     "baseline",
     "add_columns",
     "rename_columns",
@@ -29,6 +29,7 @@ pub(crate) const MIGRATION_STEPS: [&str; 20] = [
     "web_favicons_dir",
     "plugin_records",
     "app_duration_session_id",
+    "web_domain_lower_index",
 ];
 
 const BASELINE_SQL: &str = r#"
@@ -378,6 +379,16 @@ pub(crate) async fn run(pool: &SqlitePool, tz_id: &str) -> anyhow::Result<()> {
         .await
         .context("重建 AppDurationRequests 会话主键")?;
         mark_done(&mut tx, "app_duration_session_id").await?;
+    }
+
+    if !is_done(&mut tx, "web_domain_lower_index").await? {
+        execute_logged(
+            &mut tx,
+            "创建站点域名小写表达式索引",
+            "CREATE INDEX IF NOT EXISTS idx_websitemodels_domain_lower ON WebSiteModels(LOWER(Domain))",
+        )
+        .await?;
+        mark_done(&mut tx, "web_domain_lower_index").await?;
     }
 
     tx.commit().await.context("提交迁移事务失败")?;
@@ -769,6 +780,7 @@ async fn convert_local_to_utc(
                 .context("写入时间转换临时表失败")?;
         }
 
+        cache.clear();
         converted += batch_count;
         info!("表 {} 已处理 {} / {} 条", table, converted, total);
     }

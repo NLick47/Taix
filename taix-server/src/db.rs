@@ -27,9 +27,6 @@ pub async fn init_db(db_path: &str, tz_id: &str) -> anyhow::Result<SqlitePool> {
         .map_err(|e| anyhow::anyhow!("Failed to open database {}: {}", db_path, e))?;
 
     let file_ready = path.exists() && tokio::fs::metadata(path).await?.len() > 0;
-    if file_ready {
-        check_integrity(&pool, db_path).await?;
-    }
 
     let needs_backup = migrations::has_pending_migrations(&pool)
         .await
@@ -42,6 +39,7 @@ pub async fn init_db(db_path: &str, tz_id: &str) -> anyhow::Result<SqlitePool> {
         })?;
 
     if needs_backup && file_ready {
+        check_integrity(&pool, db_path).await?;
         checkpoint_wal(&pool, db_path).await?;
         ensure_writable(&pool, db_path).await?;
 
@@ -75,7 +73,7 @@ pub async fn init_db(db_path: &str, tz_id: &str) -> anyhow::Result<SqlitePool> {
 
 async fn check_integrity(pool: &SqlitePool, db_path: &str) -> anyhow::Result<()> {
     let result: Result<Vec<(String,)>, _> =
-        sqlx::query_as("PRAGMA quick_check").fetch_all(pool).await;
+        sqlx::query_as("PRAGMA quick_check(1)").fetch_all(pool).await;
     match result {
         Ok(rows) => {
             let mut details: Vec<String> = rows

@@ -193,18 +193,27 @@ impl DataService {
         let today = Utc::now().with_timezone(&tz).date_naive();
         let (day_start_utc, _) = tz_date_to_utc_range(today, &tz);
         let day_start = day_start_utc.timestamp();
+        let floor = chrono::DateTime::from_timestamp(
+            day_start - crate::constants::SECS_PER_DAY,
+            0,
+        )
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
 
         // 与今日的重叠时长：overlap = max(0, start + Duration - max(start, 今日 0 点))
         const CLIP: &str = "MAX(0, (CAST(strftime('%s', adr.StartDateTime) AS INTEGER) + adr.Duration) \
              - MAX(CAST(strftime('%s', adr.StartDateTime) AS INTEGER), ?1))";
         // 只扫「结束时间在今天之后」的行；表按天清理，全表扫可接受
-        const ONSET: &str = "CAST(strftime('%s', adr.StartDateTime) AS INTEGER) + adr.Duration > ?1";
+        const ONSET: &str = "CAST(strftime('%s', adr.StartDateTime) AS INTEGER) + adr.Duration > ?1 \
+             AND adr.StartDateTime >= ?2";
 
         let mut per_process: Vec<(String, i64)> = sqlx::query_as(&format!(
             "SELECT adr.ProcessName, SUM({CLIP}) FROM AppDurationRequests adr \
+             INDEXED BY idx_appduration_start \
              WHERE {ONSET} GROUP BY adr.ProcessName",
         ))
         .bind(day_start)
+        .bind(&floor)
         .fetch_all(pool)
         .await?;
 
@@ -217,13 +226,14 @@ impl DataService {
         // 分类按进程名联 AppModels 近似归属
         let mut categories: Vec<(String, i64)> = sqlx::query_as(&format!(
             "SELECT COALESCE(c.Name, '未分类') AS CName, SUM({CLIP}) \
-             FROM AppDurationRequests adr \
+             FROM AppDurationRequests adr INDEXED BY idx_appduration_start \
              JOIN AppModels a ON a.Name = adr.ProcessName \
              JOIN CategoryModels c ON c.ID = a.CategoryID \
              WHERE {ONSET} \
              GROUP BY CName ORDER BY 2 DESC",
         ))
         .bind(day_start)
+        .bind(&floor)
         .fetch_all(pool)
         .await?;
 
@@ -614,7 +624,10 @@ impl DataService {
         debug!("get_range_total_data: start={} end={}", start, end);
         let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
-        let (utc_start, utc_end) = tz_date_to_utc_range(start, &tz);
+        let (utc_start, utc_end) = (
+            tz_date_to_utc_range(start, &tz).0,
+            tz_date_to_utc_range(end, &tz).1,
+        );
         let rows = load_total_time_rows(pool, utc_start, utc_end, &excluded_vec).await?;
 
         if start == end {
