@@ -1,0 +1,40 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:controls="using:Taix.Client.Controls.Guide"
+                    xmlns:btn="using:Taix.Client.Controls.Button">
+
+    <ControlTheme x:Key="{x:Type controls:FeatureGuide}" TargetType="controls:FeatureGuide">
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border IsVisible="{TemplateBinding IsOpen}"
+                        Background="{DynamicResource PopupBackgroundBrush}"
+                        BorderBrush="{DynamicResource PopupBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="16,14"
+                        Width="320"
+                        BoxShadow="0 8 24 0 #22000000">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="{TemplateBinding Title}"
+                                   FontSize="14"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource DefaultTextBrush}" />
+                        <TextBlock Text="{TemplateBinding Description}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource SubTextBrush}"
+                                   TextWrapping="Wrap"
+                                   LineHeight="19" />
+                        <btn:Button Command="{TemplateBinding ConfirmCommand}"
+                                    Content="{TemplateBinding ConfirmText}"
+                                    HorizontalAlignment="Right"
+                                    Width="78"
+                                    Height="28"
+                                    FontSize="12"
+                                    Background="{DynamicResource ThemeBrush}"
+                                    Foreground="White" />
+                    </StackPanel>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+    </ControlTheme>
+</ResourceDictionary>

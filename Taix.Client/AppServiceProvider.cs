@@ -37,6 +37,7 @@ namespace Taix.Client;
 [Singleton(typeof(IMainServicer), typeof(MainServicer))]
 [Singleton(typeof(IShutdownService), typeof(ShutdownService))]
 [Singleton(typeof(IStateService), typeof(StateService))]
+[Singleton(typeof(IGuideService), typeof(GuideService))]
 [Singleton(typeof(ISearchService), typeof(SearchService))]
 [Singleton(typeof(IShortcutService), typeof(ShortcutService))]
 [Singleton(typeof(MainViewModel))]

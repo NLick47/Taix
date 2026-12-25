@@ -10,6 +10,7 @@
              xmlns:model="using:Taix.Client.ViewModels"
              xmlns:behaviors="using:Taix.Client.Behaviors"
              xmlns:i="using:Avalonia.Xaml.Interactivity"
+             xmlns:guide="using:Taix.Client.Controls.Guide"
              x:DataType="model:ChartPageViewModel"
              x:Class="Taix.Client.Views.ChartPage">
     <UserControl.ContextMenu>
@@ -240,7 +241,7 @@
                                     <Border Grid.Row="1" Margin="0,10,0,0"
                                             Background="{DynamicResource SettingPanelBgBrush}" Padding="20" CornerRadius="10">
                                         <StackPanel>
-                                            <charts:ColumnChart IsStack="True" Height="310" ColumnSelectedIndex="{Binding ColumnSelectedIndex,Mode=TwoWay}" IsShowTotal="False" DataMaximum="{Binding DataMaximum}" NameIndexStart="{Binding NameIndexStart}" Data="{Binding Data}" IsCanColumnSelect="{Binding IsCanColumnSelect}" />
+                                            <charts:ColumnChart IsStack="True" Height="310" IsMultiSelect="True" ColumnSelectedIndices="{Binding ColumnSelectedIndices,Mode=TwoWay}" IsShowTotal="False" DataMaximum="{Binding DataMaximum}" NameIndexStart="{Binding NameIndexStart}" Data="{Binding Data}" IsCanColumnSelect="{Binding IsCanColumnSelect}" />
 
                                             <base:View Value="{Binding DayHoursSelectedTime}" Condition="not empty">
                                                 <StackPanel>
@@ -249,15 +250,11 @@
                                                         <Border.Background>
                                                             <SolidColorBrush Color="{DynamicResource ThemeColor}" Opacity=".05" />
                                                         </Border.Background>
-                                                        <StackPanel Orientation="Horizontal">
-                                                            <base:Icon Foreground="{DynamicResource SubTextBrush}"
-                                                                       IconType="Calendar"
-                                                                       VerticalAlignment="Center" />
-                                                            <TextBlock Foreground="{DynamicResource SubTextBrush}"
-                                                                       VerticalAlignment="Center"
-                                                                       Text="{Binding DayHoursSelectedTime}"
-                                                                       FontSize="13" Margin="5,0,0,0" />
-                                                        </StackPanel>
+                                                        <TextBlock Foreground="{DynamicResource SubTextBrush}"
+                                                                   VerticalAlignment="Center"
+                                                                   Text="{Binding DayHoursSelectedTime}"
+                                                                   TextWrapping="Wrap"
+                                                                   FontSize="13" />
                                                     </Border>
                                                     <base:View Value="{Binding DayHoursData}" Condition="not empty">
                                                         <charts:ListChart IsSearch="True" Margin="0,5,0,0" Height="300" MenuType="App" Data="{Binding DayHoursData}" IsShowBadge="True" ClickCommand="{Binding ToDetailCommand}" />
@@ -437,23 +434,19 @@
                                 <Border Margin="10,10,0,0" Background="{DynamicResource SettingPanelBgBrush}"
                                         CornerRadius="10" Width="{Binding ColumnChartWidth}" Padding="20">
                                     <StackPanel>
-                                        <charts:ColumnChart IsCanColumnSelect="True" ColumnSelectedIndex="{Binding WebColSelectedIndex,Mode=TwoWay}" IsShowTotal="False" NameIndexStart="{Binding NameIndexStart}" IsStack="True" Height="305" Data="{Binding WebBrowseStatisticsData}" />
+                                        <charts:ColumnChart IsCanColumnSelect="True" IsMultiSelect="True" ColumnSelectedIndices="{Binding WebColSelectedIndices,Mode=TwoWay}" IsShowTotal="False" NameIndexStart="{Binding NameIndexStart}" IsStack="True" Height="305" Data="{Binding WebBrowseStatisticsData}" />
 
-                                        <base:View Condition="!=-1" Value="{Binding WebColSelectedIndex}">
+                                        <base:View Condition="not empty" Value="{Binding WebColSelectedIndices}">
                                             <StackPanel>
                                                 <Border Margin="0,5,0,0" HorizontalAlignment="Left" Padding="10"
                                                         CornerRadius="10">
                                                     <Border.Background>
                                                         <SolidColorBrush Color="{DynamicResource ThemeColor}" Opacity=".05" />
                                                     </Border.Background>
-                                                    <StackPanel Orientation="Horizontal">
-                                                        <base:Icon Foreground="{DynamicResource SubTextBrush}"
-                                                                   IconType="Calendar" VerticalAlignment="Center" />
-                                                        <TextBlock Foreground="{DynamicResource SubTextBrush}"
-                                                                   VerticalAlignment="Center"
-                                                                   Text="{Binding WebSitesColSelectedTimeText}" FontSize="13"
-                                                                   Margin="5,0,0,0" />
-                                                    </StackPanel>
+                                                    <TextBlock Foreground="{DynamicResource SubTextBrush}"
+                                                               VerticalAlignment="Center"
+                                                               Text="{Binding WebSitesColSelectedTimeText}" FontSize="13"
+                                                               TextWrapping="Wrap" />
                                                 </Border>
                                                 <base:View Value="{Binding WebSitesColSelectedData}" Condition="not empty">
                                                     <charts:ListChart IsShowBadge="True" IconSize="18" IsSearch="True" Margin="0,5,0,0" Height="300" Data="{Binding WebSitesColSelectedData}" ClickCommand="{Binding ToDetailCommand}" MenuType="WebSite" />
@@ -559,5 +552,16 @@
                 </TabControl>
             </StackPanel>
         </ScrollViewer>
+
+        <guide:FeatureGuide Grid.RowSpan="2"
+                            ZIndex="10"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Top"
+                            Margin="0,72,0,0"
+                            GuideId="chart-column-multiselect"
+                            Trigger="{Binding HasAnyColumnSelection}"
+                            Title="{DynamicResource MultiSelectGuideTitle}"
+                            Description="{DynamicResource MultiSelectGuideDescription}"
+                            ConfirmText="{DynamicResource GotIt}" />
     </Grid>
 </UserControl>

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,8 +34,12 @@ public partial class ChartPageViewModel : ChartPageModel
     private readonly INavigationService _navigationService;
     private readonly IStateService _stateService;
     private readonly IAppEventService _appEventService;
+    private readonly Dictionary<int, List<HoursLogModel>> _hoursColumnCache = [];
+    private readonly Dictionary<int, List<DailyLogModel>> _dailyColumnCache = [];
+    private readonly Dictionary<int, List<WebSiteModel>> _webColumnCache = [];
     private int _appCount;
     private double _totalTime;
+    private int _columnCacheGeneration;
 
     public ChartPageViewModel(
         IData data,
@@ -91,7 +96,7 @@ public partial class ChartPageViewModel : ChartPageModel
         WhenPropertyChanged(this, x => x.MonthDate, _ => OnMonthDateChangedAsync());
         WhenPropertyChanged(this, x => x.YearDate, _ => OnYearDateChangedAsync());
         WhenPropertyChanged(this, x => x.ShowType, _ => OnShowTypeChangedAsync());
-        ObservablePropertyChangedExtensions.WhenPropertyChanged(this, x => x.ColumnSelectedIndex)
+        ObservablePropertyChangedExtensions.WhenPropertyChanged(this, x => x.ColumnSelectedIndices)
             .ObserveOn(AvaloniaContextScheduler.Instance)
             .Select(_ => RxObservable.FromAsync(async ct => await LoadSelectedColDataAsync(ct)))
             .Switch()
@@ -104,7 +109,7 @@ public partial class ChartPageViewModel : ChartPageModel
             if (p != null) TabbarSelectedIndex = p.Id;
             return Task.CompletedTask;
         });
-        ObservablePropertyChangedExtensions.WhenPropertyChanged(this, x => x.WebColSelectedIndex)
+        ObservablePropertyChangedExtensions.WhenPropertyChanged(this, x => x.WebColSelectedIndices)
             .ObserveOn(AvaloniaContextScheduler.Instance)
             .Select(_ => RxObservable.FromAsync(async ct => await LoadWebSitesColSelectedDataAsync(ct)))
             .Switch()
@@ -204,6 +209,9 @@ public partial class ChartPageViewModel : ChartPageModel
 
     private async Task LoadDayDataAsync(CancellationToken cancellationToken)
     {
+        ClearColumnCaches();
+        ColumnSelectedIndices = [];
+        WebColSelectedIndices = [];
         if (ShowType.Id == 0)
         {
             var prev = Date.Date.AddDays(-1);
@@ -214,24 +222,21 @@ public partial class ChartPageViewModel : ChartPageModel
             _totalTime = totalUse;
             Data = chartData;
             RadarData = categoryData;
-            ColumnSelectedIndex = -1;
-            WebColSelectedIndex = -1;
             TotalHours = Time.ToHoursString(totalUse);
 
             ApplyTopAndDiffFromBundle(bundle);
         }
         else
         {
-            ColumnSelectedIndex = -1;
-            WebColSelectedIndex = -1;
             await LoadWebDataAsync(Date, Date, cancellationToken);
         }
     }
 
     private async Task LoadWeekDataAsync(CancellationToken cancellationToken)
     {
-        ColumnSelectedIndex = -1;
-        WebColSelectedIndex = -1;
+        ClearColumnCaches();
+        ColumnSelectedIndices = [];
+        WebColSelectedIndices = [];
         DataMaximum = 0;
         var culture = SystemLanguage.CurrentCultureInfo;
         var weekDateArr = GetWeekRange(WeekDate);
@@ -262,8 +267,9 @@ public partial class ChartPageViewModel : ChartPageModel
 
     private async Task LoadMonthlyDataAsync(CancellationToken cancellationToken)
     {
-        ColumnSelectedIndex = -1;
-        WebColSelectedIndex = -1;
+        ClearColumnCaches();
+        ColumnSelectedIndices = [];
+        WebColSelectedIndices = [];
         DataMaximum = 0;
         var dateArr = Time.GetMonthDate(MonthDate);
 
@@ -289,8 +295,9 @@ public partial class ChartPageViewModel : ChartPageModel
 
     private async Task LoadYearDataAsync(CancellationToken cancellationToken)
     {
-        ColumnSelectedIndex = -1;
-        WebColSelectedIndex = -1;
+        ClearColumnCaches();
+        ColumnSelectedIndices = [];
+        WebColSelectedIndices = [];
         DataMaximum = 0;
         var names = new string[12];
         for (var i = 0; i < 12; i++)
@@ -371,51 +378,332 @@ public partial class ChartPageViewModel : ChartPageModel
         LastWebPageCount = bundle.WebPrev.PagesTotal;
     }
 
-    private async Task LoadSelectedColDataAsync(CancellationToken cancellationToken = default)
+    private void ClearColumnCaches()
     {
-        var culture = SystemLanguage.CurrentCultureInfo;
-        if (ColumnSelectedIndex < 0)
-        {
-            DayHoursSelectedTime = string.Empty;
-            return;
-        }
+        _columnCacheGeneration++;
+        _hoursColumnCache.Clear();
+        _dailyColumnCache.Clear();
+        _webColumnCache.Clear();
+    }
 
-        List<ChartsDataModel> chartsDatas;
-        if (TabbarSelectedIndex == 0)
+    private static List<int> NormalizeSelection(IEnumerable<int>? indices) =>
+        indices == null ? [] : indices.Where(i => i >= 0).Distinct().OrderBy(i => i).ToList();
+
+    private static List<(int start, int end)> BuildColumnRuns(IReadOnlyList<int> indices)
+    {
+        var runs = new List<(int start, int end)>();
+        foreach (var index in indices)
         {
-            var time = new DateTime(Date.Year, Date.Month, Date.Day, ColumnSelectedIndex, 0, 0);
-            var format = $"{culture.DateTimeFormat.ShortDatePattern} HH";
-            DayHoursSelectedTime = time.ToString(format, culture);
-            var hoursModelList = await _dataService.GetTimeRangelogListAsync(time, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            chartsDatas = ChartDataMapper.MapFromHoursLogs(hoursModelList, true);
+            if (runs.Count > 0 && index == runs[^1].end + 1)
+                runs[^1] = (runs[^1].start, index);
+            else
+                runs.Add((index, index));
         }
-        else
+        return runs;
+    }
+
+    private static List<HoursLogModel> MergeHoursLogs(IEnumerable<HoursLogModel> logs)
+    {
+        var merged = new Dictionary<int, HoursLogModel>();
+        foreach (var log in logs)
         {
-            DateTime start, end;
-            if (TabbarSelectedIndex == 1)
+            if (log.AppModel == null) continue;
+            if (merged.TryGetValue(log.AppModelID, out var existing))
             {
-                var weekDateArr = GetWeekRange(WeekDate);
-                var time = weekDateArr.Start.AddDays(ColumnSelectedIndex);
-                DayHoursSelectedTime = time.ToString("d", culture);
-                start = end = time;
-            }
-            else if (TabbarSelectedIndex == 2)
-            {
-                var dateArr = Time.GetMonthDate(MonthDate);
-                var time = dateArr[0].AddDays(ColumnSelectedIndex);
-                DayHoursSelectedTime = time.ToString("d", culture);
-                start = end = time;
+                existing.Time += log.Time;
             }
             else
             {
-                start = new DateTime(YearDate.Year, ColumnSelectedIndex + 1, 1);
-                end = new DateTime(start.Year, start.Month, DateTime.DaysInMonth(start.Year, start.Month), 23, 59, 59);
-                DayHoursSelectedTime = start.ToString(culture.DateTimeFormat.YearMonthPattern, culture);
+                merged[log.AppModelID] = new HoursLogModel
+                {
+                    ID = log.ID,
+                    DataTime = log.DataTime,
+                    AppModelID = log.AppModelID,
+                    Time = log.Time,
+                    AppModel = log.AppModel
+                };
             }
-            var daysModelList = await _dataService.GetDateRangelogListAsync(start, end, cancellationToken: cancellationToken);
+        }
+        return merged.Values.ToList();
+    }
+
+    private static List<DailyLogModel> MergeDailyLogs(IEnumerable<DailyLogModel> logs)
+    {
+        var merged = new Dictionary<int, DailyLogModel>();
+        foreach (var log in logs)
+        {
+            if (log.AppModel == null) continue;
+            if (merged.TryGetValue(log.AppModelID, out var existing))
+            {
+                existing.Time += log.Time;
+            }
+            else
+            {
+                merged[log.AppModelID] = new DailyLogModel
+                {
+                    ID = log.ID,
+                    Date = log.Date,
+                    AppModelID = log.AppModelID,
+                    Time = log.Time,
+                    AppModel = log.AppModel
+                };
+            }
+        }
+        return merged.Values.ToList();
+    }
+
+    private static List<WebSiteModel> MergeWebSites(IEnumerable<WebSiteModel> sites)
+    {
+        var merged = new Dictionary<string, WebSiteModel>();
+        foreach (var site in sites)
+        {
+            var key = site.ID > 0 ? site.ID.ToString() : (site.Domain ?? site.Title ?? string.Empty);
+            if (merged.TryGetValue(key, out var existing))
+            {
+                merged[key] = existing with { Duration = existing.Duration + site.Duration };
+            }
+            else
+            {
+                merged[key] = site;
+            }
+        }
+        return merged.Values.ToList();
+    }
+
+    private (DateTime start, DateTime end) GetAppColumnRange(int index)
+    {
+        if (TabbarSelectedIndex == 1)
+        {
+            var time = GetWeekRange(WeekDate).Start.AddDays(index);
+            return (time, time);
+        }
+        if (TabbarSelectedIndex == 2)
+        {
+            var time = Time.GetMonthDate(MonthDate)[0].AddDays(index);
+            return (time, time);
+        }
+        var start = new DateTime(YearDate.Year, index + 1, 1);
+        var end = new DateTime(start.Year, start.Month, DateTime.DaysInMonth(start.Year, start.Month), 23, 59, 59);
+        return (start, end);
+    }
+
+    private (DateTime start, DateTime end, bool isTime) GetWebColumnRange(int index)
+    {
+        if (TabbarSelectedIndex == 0)
+        {
+            var time = new DateTime(Date.Year, Date.Month, Date.Day, index, 0, 0);
+            return (time, time, true);
+        }
+        if (TabbarSelectedIndex == 1)
+        {
+            var time = GetWeekRange(WeekDate).Start.AddDays(index);
+            return (time, time, false);
+        }
+        if (TabbarSelectedIndex == 2)
+        {
+            var time = Time.GetMonthDate(MonthDate)[0].AddDays(index);
+            return (time, time, false);
+        }
+        var start = new DateTime(YearDate.Year, index + 1, 1);
+        var end = new DateTime(start.Year, start.Month, DateTime.DaysInMonth(start.Year, start.Month), 23, 59, 59);
+        return (start, end, false);
+    }
+
+    private string FormatSingleColumnLabel(int index, CultureInfo culture)
+    {
+        if (TabbarSelectedIndex == 0)
+        {
+            var format = $"{culture.DateTimeFormat.ShortDatePattern} HH";
+            var time = new DateTime(Date.Year, Date.Month, Date.Day, index, 0, 0);
+            return time.ToString(format, culture);
+        }
+        if (TabbarSelectedIndex == 1)
+        {
+            var time = GetWeekRange(WeekDate).Start.AddDays(index);
+            return time.ToString("d", culture);
+        }
+        if (TabbarSelectedIndex == 2)
+        {
+            var time = Time.GetMonthDate(MonthDate)[0].AddDays(index);
+            return time.ToString("d", culture);
+        }
+        var month = new DateTime(YearDate.Year, index + 1, 1);
+        return month.ToString(culture.DateTimeFormat.YearMonthPattern, culture);
+    }
+
+    private static string FormatHourRange(int startIndex, int endIndex)
+    {
+        var endHour = endIndex + 1;
+        var endText = endHour == 24 ? "24" : endHour.ToString("00");
+        return $"{startIndex:00}–{endText}";
+    }
+
+    private DateTime GetDayColumnDate(int index) =>
+        TabbarSelectedIndex == 1
+            ? GetWeekRange(WeekDate).Start.AddDays(index)
+            : Time.GetMonthDate(MonthDate)[0].AddDays(index);
+
+    private string FormatDayRunsLabel(List<(int start, int end)> runs, CultureInfo culture)
+    {
+        var separator = ResourceStrings.MultiSelectSeparator;
+        var dateSeparator = culture.DateTimeFormat.DateSeparator;
+        var first = GetDayColumnDate(runs[0].start);
+        var last = GetDayColumnDate(runs[^1].end);
+
+        if (first.Year == last.Year && first.Month == last.Month)
+        {
+            var prefix = $"{first.Year}{dateSeparator}{first.Month}{dateSeparator}";
+            var parts = runs.Select(run =>
+            {
+                var startDay = GetDayColumnDate(run.start).Day;
+                return run.start == run.end
+                    ? startDay.ToString()
+                    : $"{startDay}–{GetDayColumnDate(run.end).Day}";
+            });
+            return prefix + string.Join(separator, parts);
+        }
+
+        if (first.Year == last.Year)
+        {
+            var prefix = $"{first.Year}{dateSeparator}";
+            var parts = runs.Select(run =>
+            {
+                var start = GetDayColumnDate(run.start);
+                var startText = $"{start.Month}{dateSeparator}{start.Day}";
+                if (run.start == run.end) return startText;
+                var end = GetDayColumnDate(run.end);
+                return $"{startText}–{end.Month}{dateSeparator}{end.Day}";
+            });
+            return prefix + string.Join(separator, parts);
+        }
+
+        var fullParts = runs.Select(run =>
+        {
+            var start = GetDayColumnDate(run.start);
+            var startText = $"{start.Year}{dateSeparator}{start.Month}{dateSeparator}{start.Day}";
+            if (run.start == run.end) return startText;
+            var end = GetDayColumnDate(run.end);
+            return $"{startText}–{end.Year}{dateSeparator}{end.Month}{dateSeparator}{end.Day}";
+        });
+        return string.Join(separator, fullParts);
+    }
+
+    private static string TrimCommonSuffix(string start, string end)
+    {
+        var length = 0;
+        var max = Math.Min(start.Length, end.Length);
+        while (length < max && start[^(length + 1)] == end[^(length + 1)])
+            length++;
+        return length > 0 ? start[..^length] : start;
+    }
+
+    private string FormatMonthRunsLabel(List<(int start, int end)> runs, CultureInfo culture)
+    {
+        var parts = runs.Select(run =>
+        {
+            var start = new DateTime(YearDate.Year, run.start + 1, 1);
+            var startLabel = start.ToString("MMM", culture);
+            if (run.start == run.end) return startLabel;
+            var end = new DateTime(YearDate.Year, run.end + 1, 1);
+            var endLabel = end.ToString("MMM", culture);
+            return $"{TrimCommonSuffix(startLabel, endLabel)}–{endLabel}";
+        });
+        var monthsText = string.Join(ResourceStrings.MultiSelectSeparator, parts);
+
+        var sample = new DateTime(YearDate.Year, 1, 1);
+        var fullLabel = sample.ToString(culture.DateTimeFormat.YearMonthPattern, culture);
+        var monthCandidates = new[]
+        {
+            sample.ToString("MMMM", culture),
+            sample.ToString("MMM", culture),
+            sample.ToString("MM", culture)
+        };
+        foreach (var candidate in monthCandidates.Where(c => !string.IsNullOrEmpty(c)).OrderByDescending(c => c.Length))
+        {
+            var index = fullLabel.IndexOf(candidate, StringComparison.CurrentCulture);
+            if (index < 0) continue;
+            var yearText = fullLabel.Remove(index, candidate.Length).Trim();
+            if (yearText.Length == 0) yearText = YearDate.Year.ToString();
+            return index > 0 ? $"{yearText}{monthsText}" : $"{monthsText} {yearText}";
+        }
+        return $"{YearDate.Year} {monthsText}";
+    }
+
+    private string FormatSelectedColumnLabel(IReadOnlyList<int> indices, CultureInfo culture)
+    {
+        if (indices.Count == 1)
+            return FormatSingleColumnLabel(indices[0], culture);
+
+        var runs = BuildColumnRuns(indices);
+        if (TabbarSelectedIndex == 0)
+        {
+            var dateText = Date.ToString("d", culture);
+            var ranges = runs.Select(run => FormatHourRange(run.start, run.end));
+            return $"{dateText} {string.Join(ResourceStrings.MultiSelectSeparator, ranges)}";
+        }
+        if (TabbarSelectedIndex == 3)
+            return FormatMonthRunsLabel(runs, culture);
+        return FormatDayRunsLabel(runs, culture);
+    }
+
+    private async Task LoadSelectedColDataAsync(CancellationToken cancellationToken = default)
+    {
+        var indices = NormalizeSelection(ColumnSelectedIndices);
+        if (indices.Count == 0)
+        {
+            DayHoursSelectedTime = string.Empty;
+            DayHoursData = [];
+            return;
+        }
+
+        var generation = _columnCacheGeneration;
+        var culture = SystemLanguage.CurrentCultureInfo;
+        DayHoursSelectedTime = FormatSelectedColumnLabel(indices, culture);
+        List<ChartsDataModel> chartsDatas;
+
+        if (TabbarSelectedIndex == 0)
+        {
+            var tasks = indices.Select(async index =>
+            {
+                var time = new DateTime(Date.Year, Date.Month, Date.Day, index, 0, 0);
+                if (!_hoursColumnCache.TryGetValue(index, out var logs))
+                {
+                    logs = (await _dataService.GetTimeRangelogListAsync(time, cancellationToken)).ToList();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (generation == _columnCacheGeneration)
+                        _hoursColumnCache[index] = logs;
+                }
+                return logs;
+            }).ToList();
+
+            var results = await Task.WhenAll(tasks);
             cancellationToken.ThrowIfCancellationRequested();
-            chartsDatas = ChartDataMapper.MapFromDailyLogs(daysModelList, includeBadges: true);
+            if (generation != _columnCacheGeneration) return;
+
+            var merged = MergeHoursLogs(results.SelectMany(logs => logs));
+            chartsDatas = ChartDataMapper.MapFromHoursLogs(merged, true);
+        }
+        else
+        {
+            var tasks = indices.Select(async index =>
+            {
+                var (start, end) = GetAppColumnRange(index);
+                if (!_dailyColumnCache.TryGetValue(index, out var logs))
+                {
+                    logs = (await _dataService.GetDateRangelogListAsync(start, end, cancellationToken: cancellationToken)).ToList();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (generation == _columnCacheGeneration)
+                        _dailyColumnCache[index] = logs;
+                }
+                return logs;
+            }).ToList();
+
+            var results = await Task.WhenAll(tasks);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (generation != _columnCacheGeneration) return;
+
+            var merged = MergeDailyLogs(results.SelectMany(logs => logs));
+            chartsDatas = ChartDataMapper.MapFromDailyLogs(merged, includeBadges: true);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -510,49 +798,36 @@ public partial class ChartPageViewModel : ChartPageModel
 
     private async Task LoadWebSitesColSelectedDataAsync(CancellationToken cancellationToken = default)
     {
-        if (WebColSelectedIndex < 0)
+        var indices = NormalizeSelection(WebColSelectedIndices);
+        if (indices.Count == 0)
         {
             WebSitesColSelectedTimeText = string.Empty;
             WebSitesColSelectedData = [];
             return;
         }
 
+        var generation = _columnCacheGeneration;
         var culture = SystemLanguage.CurrentCultureInfo;
-        DateTime startTime, endTime;
-        bool isTime = false;
+        WebSitesColSelectedTimeText = FormatSelectedColumnLabel(indices, culture);
+        var tasks = indices.Select(async index =>
+        {
+            var (start, end, isTime) = GetWebColumnRange(index);
+            if (!_webColumnCache.TryGetValue(index, out var sites))
+            {
+                sites = (await _webDataService.GetDateRangeWebSiteListAsync(start, end, 0, -1, isTime, cancellationToken)).ToList();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (generation == _columnCacheGeneration)
+                    _webColumnCache[index] = sites;
+            }
+            return sites;
+        }).ToList();
 
-        if (TabbarSelectedIndex == 0)
-        {
-            var format = $"{culture.DateTimeFormat.ShortDatePattern} HH";
-            var time = new DateTime(Date.Year, Date.Month, Date.Day, WebColSelectedIndex, 0, 0);
-            WebSitesColSelectedTimeText = time.ToString(format, culture);
-            isTime = true;
-            startTime = endTime = time;
-        }
-        else if (TabbarSelectedIndex == 1)
-        {
-            var weekDateArr = GetWeekRange(WeekDate);
-            var time = weekDateArr.Start.AddDays(WebColSelectedIndex);
-            WebSitesColSelectedTimeText = time.ToString("d", culture);
-            startTime = endTime = time;
-        }
-        else if (TabbarSelectedIndex == 2)
-        {
-            var dateArr = Time.GetMonthDate(MonthDate);
-            var time = dateArr[0].AddDays(WebColSelectedIndex);
-            WebSitesColSelectedTimeText = time.ToString("d", culture);
-            startTime = endTime = time;
-        }
-        else
-        {
-            startTime = new DateTime(YearDate.Year, WebColSelectedIndex + 1, 1);
-            endTime = new DateTime(startTime.Year, startTime.Month, DateTime.DaysInMonth(startTime.Year, startTime.Month), 23, 59, 59);
-            WebSitesColSelectedTimeText = startTime.ToString(culture.DateTimeFormat.YearMonthPattern);
-        }
-
-        var chartData = ChartDataMapper.MapFromWebSites(await _webDataService.GetDateRangeWebSiteListAsync(startTime, endTime, 0, -1, isTime, cancellationToken), includeBadges: true);
+        var results = await Task.WhenAll(tasks);
         cancellationToken.ThrowIfCancellationRequested();
-        WebSitesColSelectedData = chartData;
+        if (generation != _columnCacheGeneration) return;
+
+        var merged = MergeWebSites(results.SelectMany(sites => sites));
+        WebSitesColSelectedData = ChartDataMapper.MapFromWebSites(merged, includeBadges: true);
     }
 
     #endregion

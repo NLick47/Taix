@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 using Avalonia.Controls;
 using Taix.Client.Controls.Charts.Model;
 using Taix.Client.Controls.Select;
@@ -14,6 +15,8 @@ namespace Taix.Client.Models;
 public partial class ChartPageModel : ModelBase
 {
     private double _rowWidth;
+
+    public bool HasAnyColumnSelection => _columnSelectedIndices.Count > 0 || _webColSelectedIndices.Count > 0;
 
     /// <summary>
     /// 图表行的实际宽度，由视图行为（RowWidthBehavior）回写
@@ -70,7 +73,7 @@ public partial class ChartPageModel : ModelBase
 
     private string _appCount;
 
-    private int _columnSelectedIndex = -1;
+    private List<int> _columnSelectedIndices = [];
     private List<ChartsDataModel> _data;
 
     private double _dataMaximum;
@@ -112,7 +115,7 @@ public partial class ChartPageModel : ModelBase
 
     private List<ChartsDataModel> _webCategoriesPieData;
 
-    private int _webColSelectedIndex = -1;
+    private List<int> _webColSelectedIndices = [];
     private double _webPageCount;
     private double _webSiteCount;
 
@@ -314,14 +317,16 @@ public partial class ChartPageModel : ModelBase
     /// 柱状图选中列索引
     /// </summary>
     [PageState]
-    public int ColumnSelectedIndex
+    public List<int> ColumnSelectedIndices
     {
-        get => _columnSelectedIndex;
+        get => _columnSelectedIndices;
         set
         {
-            if (_columnSelectedIndex == value) return;
-            _columnSelectedIndex = value;
+            var next = value ?? [];
+            if (_columnSelectedIndices.SequenceEqual(next)) return;
+            _columnSelectedIndices = next;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(HasAnyColumnSelection));
         }
     }
 
@@ -595,14 +600,16 @@ public partial class ChartPageModel : ModelBase
     /// 网页浏览数据柱状图选中列索引
     /// </summary>
     [PageState]
-    public int WebColSelectedIndex
+    public List<int> WebColSelectedIndices
     {
-        get => _webColSelectedIndex;
+        get => _webColSelectedIndices;
         set
         {
-            if (_webColSelectedIndex == value) return;
-            _webColSelectedIndex = value;
+            var next = value ?? [];
+            if (_webColSelectedIndices.SequenceEqual(next)) return;
+            _webColSelectedIndices = next;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(HasAnyColumnSelection));
         }
     }
 

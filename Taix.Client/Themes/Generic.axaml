@@ -62,6 +62,8 @@
 
         <ResourceInclude Source="/Themes/ColorPicker/ColorPicker.axaml" />
 
+        <ResourceInclude Source="/Themes/Guide/FeatureGuide.axaml" />
+
 
         <ResourceInclude Source="/Themes/Tabbar/Tabbar.axaml" />
         <ResourceInclude Source="/Themes/PageContainer.axaml" />

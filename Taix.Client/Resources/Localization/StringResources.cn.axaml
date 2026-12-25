@@ -155,6 +155,10 @@
     <system:String x:Key="CategoryVsLastYear">比去年同期</system:String>
     <system:String x:Key="CategoryPeakDay">单日峰值</system:String>
     <system:String x:Key="CategoryColumnHint">点击柱子查看该时段，再次点击返回全部</system:String>
+    <system:String x:Key="MultiSelectSeparator">、</system:String>
+    <system:String x:Key="MultiSelectGuideTitle">多选时段</system:String>
+    <system:String x:Key="MultiSelectGuideDescription">按住拖拽可框选连续时段，Ctrl / ⌘ + 点击可增减单个时段，点击空白处清空选择。</system:String>
+    <system:String x:Key="GotIt">知道了</system:String>
     <system:String x:Key="CategoryOverview">周期概览</system:String>
     <system:String x:Key="SearchTypeCategoryApp">应用分类</system:String>
     <system:String x:Key="SearchTypeCategoryWeb">网站分类</system:String>

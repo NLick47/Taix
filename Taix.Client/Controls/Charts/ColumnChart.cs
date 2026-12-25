@@ -43,6 +43,14 @@ public class ColumnChart : TemplatedControl
         AvaloniaProperty.RegisterDirect<ColumnChart, int>(
             nameof(ColumnSelectedIndex), o => o.ColumnSelectedIndex, (o, v) => o.ColumnSelectedIndex = v);
 
+    public static readonly DirectProperty<ColumnChart, bool> IsMultiSelectProperty =
+        AvaloniaProperty.RegisterDirect<ColumnChart, bool>(
+            nameof(IsMultiSelect), o => o.IsMultiSelect, (o, v) => o.IsMultiSelect = v);
+
+    public static readonly DirectProperty<ColumnChart, List<int>> ColumnSelectedIndicesProperty =
+        AvaloniaProperty.RegisterDirect<ColumnChart, List<int>>(
+            nameof(ColumnSelectedIndices), o => o.ColumnSelectedIndices, (o, v) => o.ColumnSelectedIndices = v);
+
     public static readonly DirectProperty<ColumnChart, bool> IsShowCategoryProperty =
         AvaloniaProperty.RegisterDirect<ColumnChart, bool>(
             nameof(IsShowCategory), o => o.IsShowCategory, (o, v) => o.IsShowCategory = v);
@@ -94,6 +102,8 @@ public class ColumnChart : TemplatedControl
     private bool _isShowTotal = true;
     private bool _isCanColumnSelect;
     private int _columnSelectedIndex = -1;
+    private bool _isMultiSelect;
+    private List<int> _columnSelectedIndices = [];
     private bool _isShowCategory = true;
     private ChartDataValueType _dataValueType;
     private string _total = string.Empty;
@@ -117,6 +127,8 @@ public class ColumnChart : TemplatedControl
     public bool IsShowTotal { get => _isShowTotal; set => SetAndRaise(IsShowTotalProperty, ref _isShowTotal, value); }
     public bool IsCanColumnSelect { get => _isCanColumnSelect; set => SetAndRaise(IsCanColumnSelectProperty, ref _isCanColumnSelect, value); }
     public int ColumnSelectedIndex { get => _columnSelectedIndex; set => SetAndRaise(ColumnSelectedIndexProperty, ref _columnSelectedIndex, value); }
+    public bool IsMultiSelect { get => _isMultiSelect; set => SetAndRaise(IsMultiSelectProperty, ref _isMultiSelect, value); }
+    public List<int> ColumnSelectedIndices { get => _columnSelectedIndices; set => SetAndRaise(ColumnSelectedIndicesProperty, ref _columnSelectedIndices, value ?? []); }
     public bool IsShowCategory { get => _isShowCategory; set => SetAndRaise(IsShowCategoryProperty, ref _isShowCategory, value); }
     public ChartDataValueType DataValueType { get => _dataValueType; set => SetAndRaise(DataValueTypeProperty, ref _dataValueType, value); }
     public string Total { get => _total; set => SetAndRaise(TotalProperty, ref _total, value); }
@@ -136,11 +148,15 @@ public class ColumnChart : TemplatedControl
         base.OnApplyTemplate(e);
         _chartCanvas = e.NameScope.Find<ColumnChartCanvas>("TypeColumnCanvas");
         if (_chartCanvas != null)
+        {
             _chartCanvas.SetOwner(this);
+            _chartCanvas.Cursor = new Cursor(IsCanColumnSelect ? StandardCursorType.Hand : StandardCursorType.Arrow);
+        }
         _emptyDataView = e.NameScope.Find<EmptyData>("EmptyDataView");
         _chartBorder = e.NameScope.Find<Border>("ChartBorder");
         UpdateVisibility();
         UpdateComputedValues();
+        _chartCanvas?.SyncSelectionLegend();
         _chartCanvas?.InvalidateVisual();
     }
 
@@ -152,11 +168,22 @@ public class ColumnChart : TemplatedControl
         {
             UpdateVisibility();
             UpdateComputedValues();
+            _chartCanvas?.ResetInteractionState();
+            _chartCanvas?.SyncSelectionLegend();
             _chartCanvas?.InvalidateVisual();
         }
 
-        if (change.Property == ColumnSelectedIndexProperty)
+        if (change.Property == ColumnSelectedIndexProperty || change.Property == ColumnSelectedIndicesProperty ||
+            change.Property == IsMultiSelectProperty)
+        {
             _chartCanvas?.InvalidateVisual();
+            _chartCanvas?.SyncSelectionLegend();
+        }
+
+        if (change.Property == IsCanColumnSelectProperty && _chartCanvas != null)
+        {
+            _chartCanvas.Cursor = new Cursor(IsCanColumnSelect ? StandardCursorType.Hand : StandardCursorType.Arrow);
+        }
     }
 
     internal void UpdateComputedValues()
@@ -190,14 +217,30 @@ public class ColumnChart : TemplatedControl
         ColumnInfoList = BuildLegend(list, -1);
     }
 
-    internal List<ChartColumnInfoModel> BuildLegend(List<ChartsDataModel> list, int colIndex)
+    internal List<ChartColumnInfoModel> BuildLegend(List<ChartsDataModel> list, int colIndex) =>
+        BuildLegend(list, colIndex < 0 ? null : [colIndex]);
+
+    internal List<ChartColumnInfoModel> BuildLegend(List<ChartsDataModel> list, IReadOnlyCollection<int>? colIndices)
     {
         var result = new List<ChartColumnInfoModel>();
         double total = 0;
 
         foreach (var item in list)
         {
-            var value = colIndex < 0 ? item.Values.Sum() : item.Values[colIndex];
+            double value;
+            if (colIndices == null || colIndices.Count == 0)
+            {
+                value = item.Values.Sum();
+            }
+            else
+            {
+                value = 0;
+                foreach (var index in colIndices)
+                {
+                    if (index >= 0 && index < item.Values.Length)
+                        value += item.Values[index];
+                }
+            }
             if (value > 0)
             {
                 result.Add(new ChartColumnInfoModel
@@ -248,6 +291,12 @@ public class ColumnChartCanvas : Control
     private int _columnCount;
     private readonly Dictionary<int, List<ChartColumnInfoModel>> _columnPopupData = new();
     private bool _isLegendDefault = true;
+    private bool _isPointerDown;
+    private int _dragStartIndex = -1;
+    private int _dragCurrentIndex = -1;
+    private bool _dragAdditive;
+    private bool _dragMoved;
+    private List<int> _dragBaseSelection = [];
 
     private const double UnselectedColumnOpacity = 0.32;
     private const double HoverBarLiftOpacity = 0.16;
@@ -266,6 +315,43 @@ public class ColumnChartCanvas : Control
     private const double FallbackSelectedStrokeOpacity = 0.6;
 
     internal void SetOwner(ColumnChart owner) => _owner = owner;
+
+    internal void ResetInteractionState()
+    {
+        _hoverColumnIndex = -1;
+        _isLegendDefault = true;
+    }
+
+    internal void SyncSelectionLegend()
+    {
+        if (_owner == null) return;
+        var selected = GetSelectedIndices();
+        if (selected.Count > 0)
+        {
+            UpdateLegendForSelection(selected);
+        }
+        else if (!_isLegendDefault)
+        {
+            RestoreDefaultLegend();
+        }
+    }
+
+    private List<int> GetSelectedIndices()
+    {
+        if (_owner == null) return [];
+        if (_owner.IsMultiSelect)
+        {
+            if (_owner.ColumnSelectedIndices == null) return [];
+            return _owner.ColumnSelectedIndices
+                .Where(index => index >= 0)
+                .Distinct()
+                .OrderBy(index => index)
+                .ToList();
+        }
+        return _owner.ColumnSelectedIndex >= 0 ? [_owner.ColumnSelectedIndex] : [];
+    }
+
+    private bool HasSelection() => GetSelectedIndices().Count > 0;
 
     protected override Size MeasureOverride(Size availableSize)
     {
@@ -335,14 +421,33 @@ public class ColumnChartCanvas : Control
         var subTextBrush = new SolidColorBrush(Color.Parse("#FF8A8A8A"));
         var themeColor = Color.Parse(themeColorStr);
 
-        var selectedIndex = _owner.IsCanColumnSelect ? _owner.ColumnSelectedIndex : -1;
-        var hasSelection = selectedIndex >= 0 && selectedIndex < columns;
+        var selectedSet = new HashSet<int>();
+        if (_owner.IsCanColumnSelect)
+        {
+            if (_owner.IsMultiSelect)
+            {
+                if (_owner.ColumnSelectedIndices != null)
+                {
+                    foreach (var index in _owner.ColumnSelectedIndices)
+                    {
+                        if (index >= 0 && index < columns)
+                            selectedSet.Add(index);
+                    }
+                }
+            }
+            else if (_owner.ColumnSelectedIndex >= 0 && _owner.ColumnSelectedIndex < columns)
+            {
+                selectedSet.Add(_owner.ColumnSelectedIndex);
+            }
+        }
+        var hasSelection = selectedSet.Count > 0;
         var hoverIndex = _hoverColumnIndex >= 0 && _hoverColumnIndex < columns ? _hoverColumnIndex : -1;
 
         var hoverFill = TryGetBrush("ListItemHoverBrush")
                         ?? new SolidColorBrush(themeColor) { Opacity = FallbackHoverFillOpacity };
-        var selectedFill = TryGetBrush("NavSelectedGlassBrush", hoverIndex == selectedIndex ? 1.25 : 1)
+        var selectedFill = TryGetBrush("NavSelectedGlassBrush")
                            ?? new SolidColorBrush(themeColor) { Opacity = FallbackSelectedFillOpacity };
+        var selectedHoverFill = TryGetBrush("NavSelectedGlassBrush", 1.25) ?? selectedFill;
         var hoverHalo = TryGetBrush("NavSelectedGlassBorderBrush", 0.9)
                         ?? new SolidColorBrush(themeColor) { Opacity = FallbackHoverHaloOpacity };
         var hoverStroke = TryGetBrush("NavSelectedGlassBorderBrush", 1.6)
@@ -354,10 +459,13 @@ public class ColumnChartCanvas : Control
 
         _columnPopupData.Clear();
 
-        if (hoverIndex >= 0 && hoverIndex != selectedIndex)
+        if (hoverIndex >= 0 && !selectedSet.Contains(hoverIndex))
             FillColumnBand(context, hoverIndex, height, hoverFill);
         if (hasSelection)
-            FillColumnBand(context, selectedIndex, height, selectedFill);
+        {
+            foreach (var index in selectedSet)
+                FillColumnBand(context, index, height, index == hoverIndex ? selectedHoverFill : selectedFill);
+        }
 
         // 绘制列名
         for (var i = 0; i < columns; i++)
@@ -366,7 +474,7 @@ public class ColumnChartCanvas : Control
                 ? columnNames[i]
                 : (i + _owner.NameIndexStart).ToString();
 
-            var isSelected = hasSelection && i == selectedIndex;
+            var isSelected = selectedSet.Contains(i);
             var isHovered = i == hoverIndex;
             var nameBrush = isSelected || isHovered ? new SolidColorBrush(themeColor) : subTextBrush;
             var formattedText = CreateFormattedText(colName, 12, nameBrush,
@@ -398,7 +506,7 @@ public class ColumnChartCanvas : Control
                     var color = Color.Parse(colColorStr);
                     var brush = new SolidColorBrush(color)
                     {
-                        Opacity = hasSelection && i != selectedIndex ? UnselectedColumnOpacity : 1
+                        Opacity = hasSelection && !selectedSet.Contains(i) ? UnselectedColumnOpacity : 1
                     };
                     var barRect = new Rect(rectX, rectY, colValueRectWidth, rectHeight);
                     context.DrawRectangle(brush, null, barRect, barRadius, barRadius);
@@ -442,8 +550,11 @@ public class ColumnChartCanvas : Control
         DrawRefLine(context, avgText, chartHeight, avgY, width, new SolidColorBrush(themeColor));
 
         if (hasSelection)
-            StrokeColumnBand(context, selectedIndex, height, selectedHalo, SelectedHaloWidth, selectedStroke);
-        if (hoverIndex >= 0 && hoverIndex != selectedIndex)
+        {
+            foreach (var index in selectedSet)
+                StrokeColumnBand(context, index, height, selectedHalo, SelectedHaloWidth, selectedStroke);
+        }
+        if (hoverIndex >= 0 && !selectedSet.Contains(hoverIndex))
             StrokeColumnBand(context, hoverIndex, height, hoverHalo, HoverHaloWidth, hoverStroke);
     }
 
@@ -526,6 +637,26 @@ public class ColumnChartCanvas : Control
         base.OnPointerMoved(e);
         if (_owner == null) return;
 
+        if (_isPointerDown)
+        {
+            if (_columnCount > 0)
+            {
+                var dragPos = e.GetPosition(this);
+                var dragIndex = (int)(dragPos.X / _columnWidth);
+                if (dragIndex < 0) dragIndex = 0;
+                else if (dragIndex >= _columnCount) dragIndex = _columnCount - 1;
+                if (dragIndex != _dragCurrentIndex)
+                {
+                    _dragCurrentIndex = dragIndex;
+                    _dragMoved = true;
+                    ApplyDragSelection();
+                }
+            }
+            if (_owner.IsShowValuesPopup) _owner.IsShowValuesPopup = false;
+            if (_hoverColumnIndex >= 0) ClearHover();
+            return;
+        }
+
         var pos = e.GetPosition(this);
         var colIndex = (int)(pos.X / _columnWidth);
 
@@ -534,7 +665,7 @@ public class ColumnChartCanvas : Control
             if (_hoverColumnIndex >= 0)
             {
                 ClearHover();
-                if (_owner.ColumnSelectedIndex < 0 && !_isLegendDefault)
+                if (!HasSelection() && !_isLegendDefault)
                     RestoreDefaultLegend();
                 _owner.IsShowValuesPopup = false;
             }
@@ -573,14 +704,14 @@ public class ColumnChartCanvas : Control
                 if (!_owner.IsShowValuesPopup)
                     _owner.IsShowValuesPopup = true;
 
-                if (_owner.ColumnSelectedIndex < 0)
+                if (!HasSelection())
                     UpdateLegendForColumn(colIndex);
             }
             else
             {
                 _owner.IsShowValuesPopup = false;
                 // 只在图例不是默认状态时才恢复，避免重复更新
-                if (_owner.ColumnSelectedIndex < 0 && !_isLegendDefault)
+                if (!HasSelection() && !_isLegendDefault)
                     RestoreDefaultLegend();
             }
         }
@@ -593,7 +724,7 @@ public class ColumnChartCanvas : Control
         if (_owner != null)
         {
             _owner.IsShowValuesPopup = false;
-            if (_owner.ColumnSelectedIndex < 0 && !_isLegendDefault)
+            if (!HasSelection() && !_isLegendDefault)
                 RestoreDefaultLegend();
         }
     }
@@ -602,37 +733,132 @@ public class ColumnChartCanvas : Control
     {
         base.OnPointerPressed(e);
         if (_owner == null) return;
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
 
         var pos = e.GetPosition(this);
         var colIndex = (int)(pos.X / _columnWidth);
+        var isValidColumn = colIndex >= 0 && colIndex < _columnCount;
 
-        if (colIndex >= 0 && colIndex < _columnCount && _owner.IsCanColumnSelect)
+        if (!isValidColumn)
         {
-            if (_owner.ColumnSelectedIndex == colIndex)
+            if (_owner.IsCanColumnSelect)
             {
-                _owner.ColumnSelectedIndex = -1;
-                RestoreDefaultLegend();
+                if (_owner.IsMultiSelect)
+                {
+                    if ((_owner.ColumnSelectedIndices?.Count ?? 0) > 0)
+                        _owner.ColumnSelectedIndices = [];
+                }
+                else if (_owner.ColumnSelectedIndex >= 0)
+                {
+                    _owner.ColumnSelectedIndex = -1;
+                }
             }
-            else
-            {
-                _owner.ColumnSelectedIndex = colIndex;
-                UpdateLegendForColumn(colIndex);
-            }
+            return;
         }
-        else if ((colIndex < 0 || colIndex >= _columnCount) && _owner.IsCanColumnSelect)
+
+        if (!_owner.IsCanColumnSelect) return;
+
+        if (!_owner.IsMultiSelect)
         {
-            _owner.ColumnSelectedIndex = -1;
-            RestoreDefaultLegend();
+            _owner.ColumnSelectedIndex = _owner.ColumnSelectedIndex == colIndex ? -1 : colIndex;
+            return;
         }
+
+        _isPointerDown = true;
+        _dragStartIndex = colIndex;
+        _dragCurrentIndex = colIndex;
+        _dragAdditive = e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta);
+        _dragMoved = false;
+        _dragBaseSelection = GetSelectedIndices();
+        e.Pointer.Capture(this);
+        e.Handled = true;
     }
 
-    private void UpdateLegendForColumn(int colIndex)
+    protected override void OnPointerReleased(PointerReleasedEventArgs e)
+    {
+        base.OnPointerReleased(e);
+        if (!_isPointerDown) return;
+
+        if (!_dragMoved && _owner != null && _dragStartIndex >= 0 && _dragStartIndex < _columnCount)
+            ApplyClickSelection(_dragStartIndex, _dragAdditive);
+
+        ResetDragState();
+        e.Pointer.Capture(null);
+    }
+
+    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
+    {
+        base.OnPointerCaptureLost(e);
+        if (_isPointerDown)
+            ResetDragState();
+    }
+
+    private void ApplyClickSelection(int colIndex, bool additive)
+    {
+        if (_owner == null) return;
+
+        if (additive)
+        {
+            var selected = _dragBaseSelection.Where(index => index >= 0 && index < _columnCount).ToList();
+            if (!selected.Remove(colIndex))
+                selected.Add(colIndex);
+            selected.Sort();
+            _owner.ColumnSelectedIndices = selected;
+            return;
+        }
+
+        var current = GetSelectedIndices();
+        if (current.Count == 1 && current[0] == colIndex)
+            _owner.ColumnSelectedIndices = [];
+        else
+            _owner.ColumnSelectedIndices = [colIndex];
+    }
+
+    private void ApplyDragSelection()
+    {
+        if (_owner == null) return;
+
+        var start = Math.Min(_dragStartIndex, _dragCurrentIndex);
+        var end = Math.Max(_dragStartIndex, _dragCurrentIndex);
+        var selected = new HashSet<int>();
+        if (_dragAdditive)
+        {
+            foreach (var index in _dragBaseSelection)
+            {
+                if (index >= 0 && index < _columnCount)
+                    selected.Add(index);
+            }
+        }
+        for (var i = start; i <= end; i++)
+        {
+            if (i >= 0 && i < _columnCount)
+                selected.Add(i);
+        }
+        _owner.ColumnSelectedIndices = selected.OrderBy(index => index).ToList();
+    }
+
+    private void ResetDragState()
+    {
+        _isPointerDown = false;
+        _dragStartIndex = -1;
+        _dragCurrentIndex = -1;
+        _dragAdditive = false;
+        _dragMoved = false;
+        _dragBaseSelection = [];
+    }
+
+    private void UpdateLegendForSelection(List<int> selectedIndices)
     {
         if (_owner == null) return;
         var list = _owner.Data?.ToList();
         if (list == null || list.Count == 0) return;
-        _owner.ColumnInfoList = _owner.BuildLegend(list, colIndex);
+        _owner.ColumnInfoList = _owner.BuildLegend(list, selectedIndices);
         _isLegendDefault = false;
+    }
+
+    private void UpdateLegendForColumn(int colIndex)
+    {
+        UpdateLegendForSelection([colIndex]);
     }
 
     private void RestoreDefaultLegend()

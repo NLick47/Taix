@@ -33,6 +33,10 @@ public static class ResourceStrings
     public static string CategoryVsLastMonth => GetStringValue("CategoryVsLastMonth");
     public static string CategoryVsLastYear => GetStringValue("CategoryVsLastYear");
     public static string CategoryPeakDay => GetStringValue("CategoryPeakDay");
+    public static string MultiSelectSeparator => GetStringValue("MultiSelectSeparator");
+    public static string MultiSelectGuideTitle => GetStringValue("MultiSelectGuideTitle");
+    public static string MultiSelectGuideDescription => GetStringValue("MultiSelectGuideDescription");
+    public static string GotIt => GetStringValue("GotIt");
     public static string DefaultView => GetStringValue("DefaultView");
     public static string SummaryView => GetStringValue("SummaryView");
     public static string CategoryView => GetStringValue("CategoryView");

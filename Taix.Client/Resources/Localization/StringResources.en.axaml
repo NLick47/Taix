@@ -152,6 +152,10 @@
     <system:String x:Key="CategoryVsLastYear">vs same period last year</system:String>
     <system:String x:Key="CategoryPeakDay">Peak day</system:String>
     <system:String x:Key="CategoryColumnHint">Click a column for that period, click again for all</system:String>
+    <system:String x:Key="MultiSelectSeparator">, </system:String>
+    <system:String x:Key="MultiSelectGuideTitle">Multi-select periods</system:String>
+    <system:String x:Key="MultiSelectGuideDescription">Drag across bars to select a range, Ctrl / ⌘ + click to toggle a period, click empty area to clear.</system:String>
+    <system:String x:Key="GotIt">Got it</system:String>
     <system:String x:Key="CategoryOverview">Period Overview</system:String>
     <system:String x:Key="SearchTypeCategoryApp">App Category</system:String>
     <system:String x:Key="SearchTypeCategoryWeb">Web Category</system:String>

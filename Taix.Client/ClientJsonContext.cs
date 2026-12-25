@@ -12,6 +12,7 @@ namespace Taix.Client;
 [JsonSerializable(typeof(GeneralModel))]
 [JsonSerializable(typeof(BehaviorModel))]
 [JsonSerializable(typeof(ShortcutModel))]
+[JsonSerializable(typeof(GuideStateModel))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(ObservableCollection<string>))]
 [JsonSerializable(typeof(GithubRelease.GithubModel))]
