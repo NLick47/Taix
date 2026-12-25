@@ -45,7 +45,9 @@ public class GuideService : IGuideService
         {
             var dismissed = GetDismissed();
             if (!dismissed.Add(guideId)) return;
+#if !GUIDE_DEBUG
             Save(dismissed);
+#endif
         }
     }
 
@@ -54,6 +56,7 @@ public class GuideService : IGuideService
         if (_dismissed != null) return _dismissed;
 
         _dismissed = new HashSet<string>(StringComparer.Ordinal);
+#if !GUIDE_DEBUG
         try
         {
             if (File.Exists(CacheFilePath))
@@ -74,6 +77,7 @@ public class GuideService : IGuideService
         {
             Logger.Warn($"读取引导状态失败: {ex.Message}");
         }
+#endif
         return _dismissed;
     }
 

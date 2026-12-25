@@ -12,6 +12,7 @@ using Taix.Client.Events;
 using Taix.Client.Foundation;
 using Taix.Client.Foundation.Rx;
 using Taix.Client.Librarys;
+using Taix.Client.Logging;
 using Taix.Client.Models;
 using Taix.Client.Models.Navigation;
 using Taix.Client.Servicers;
@@ -98,7 +99,7 @@ public partial class ChartPageViewModel : ChartPageModel
         WhenPropertyChanged(this, x => x.ShowType, _ => OnShowTypeChangedAsync());
         ObservablePropertyChangedExtensions.WhenPropertyChanged(this, x => x.ColumnSelectedIndices)
             .ObserveOn(AvaloniaContextScheduler.Instance)
-            .Select(_ => RxObservable.FromAsync(async ct => await LoadSelectedColDataAsync(ct)))
+            .Select(_ => RxObservable.FromAsync(ct => RunColumnLoadSafelyAsync(LoadSelectedColDataAsync, ct)))
             .Switch()
             .Subscribe()
             .DisposeWith(Disposables);
@@ -111,7 +112,7 @@ public partial class ChartPageViewModel : ChartPageModel
         });
         ObservablePropertyChangedExtensions.WhenPropertyChanged(this, x => x.WebColSelectedIndices)
             .ObserveOn(AvaloniaContextScheduler.Instance)
-            .Select(_ => RxObservable.FromAsync(async ct => await LoadWebSitesColSelectedDataAsync(ct)))
+            .Select(_ => RxObservable.FromAsync(ct => RunColumnLoadSafelyAsync(LoadWebSitesColSelectedDataAsync, ct)))
             .Switch()
             .Subscribe()
             .DisposeWith(Disposables);
@@ -132,6 +133,21 @@ public partial class ChartPageViewModel : ChartPageModel
         SaveState(_stateService);
         SaveCachedDataVersion(_stateService, _appEventService);
         base.OnNavigatedFrom();
+    }
+
+    private static async Task RunColumnLoadSafelyAsync(Func<CancellationToken, Task> loader, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await loader(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"加载选中时段数据失败: {ex.Message}", ex);
+        }
     }
 
     private Task OnDateChangedAsync() => ExecuteAsync(LoadDayDataAsync);
@@ -594,7 +610,10 @@ public partial class ChartPageViewModel : ChartPageModel
         var max = Math.Min(start.Length, end.Length);
         while (length < max && start[^(length + 1)] == end[^(length + 1)])
             length++;
-        return length > 0 ? start[..^length] : start;
+        if (length == 0 || length >= start.Length) return start;
+        if (!char.IsDigit(start[^(length + 1)])) return start;
+
+        return start[..^length];
     }
 
     private string FormatMonthRunsLabel(List<(int start, int end)> runs, CultureInfo culture)

@@ -18,6 +18,14 @@
         <DefineConstants>$(DefineConstants);MACOS</DefineConstants>
     </PropertyGroup>
 
+    <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+        <GuideDebugSwitch Condition="'$(GuideDebugSwitch)' == ''">true</GuideDebugSwitch>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(GuideDebugSwitch)' == 'true'">
+        <DefineConstants>$(DefineConstants);GUIDE_DEBUG</DefineConstants>
+    </PropertyGroup>
+
     <PropertyGroup Condition="'$(PublishAot)' == 'true'">
         <TrimMode>full</TrimMode>
         <BuiltInComInteropSupport>false</BuiltInComInteropSupport>

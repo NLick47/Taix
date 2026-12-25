@@ -19,7 +19,7 @@
         </ContextMenu>
     </UserControl.ContextMenu>
 
-    <Grid RowDefinitions="Auto,*" Margin="20">
+    <Grid x:Name="ChartPageRoot" RowDefinitions="Auto,*" Margin="20">
         <!-- ═══ Row 0：标题 · 应用/网站 · 日期 · 周期 ═══ -->
         <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="0,5,0,20">
                 <StackPanel Grid.Column="0" Orientation="Horizontal"
@@ -553,11 +553,11 @@
             </StackPanel>
         </ScrollViewer>
 
-        <guide:FeatureGuide Grid.RowSpan="2"
+        <guide:FeatureGuide x:Name="MultiSelectGuide"
+                            Grid.RowSpan="2"
                             ZIndex="10"
-                            HorizontalAlignment="Center"
+                            HorizontalAlignment="Left"
                             VerticalAlignment="Top"
-                            Margin="0,72,0,0"
                             GuideId="chart-column-multiselect"
                             Trigger="{Binding HasAnyColumnSelection}"
                             Title="{DynamicResource MultiSelectGuideTitle}"
