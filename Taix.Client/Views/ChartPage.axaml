@@ -257,7 +257,7 @@
                                                                    FontSize="13" />
                                                     </Border>
                                                     <base:View Value="{Binding DayHoursData}" Condition="not empty">
-                                                        <charts:ListChart IsSearch="True" Margin="0,5,0,0" Height="300" MenuType="App" Data="{Binding DayHoursData}" IsShowBadge="True" ClickCommand="{Binding ToDetailCommand}" />
+                                                        <charts:ListChart IsSearch="True" IsCompactSearchHeader="True" IsScrollIsolationEnabled="True" MaxHeight="540" Margin="0,5,0,0" MenuType="App" Data="{Binding DayHoursData}" IsShowBadge="True" ClickCommand="{Binding ToDetailCommand}" />
                                                     </base:View>
                                                     <base:View Value="{Binding DayHoursData}" Condition="empty">
                                                         <base:EmptyData />
@@ -449,7 +449,7 @@
                                                                TextWrapping="Wrap" />
                                                 </Border>
                                                 <base:View Value="{Binding WebSitesColSelectedData}" Condition="not empty">
-                                                    <charts:ListChart IsShowBadge="True" IconSize="18" IsSearch="True" Margin="0,5,0,0" Height="300" Data="{Binding WebSitesColSelectedData}" ClickCommand="{Binding ToDetailCommand}" MenuType="WebSite" />
+                                                    <charts:ListChart IsShowBadge="True" IconSize="18" IsSearch="True" IsCompactSearchHeader="True" IsScrollIsolationEnabled="True" MaxHeight="540" Margin="0,5,0,0" Data="{Binding WebSitesColSelectedData}" ClickCommand="{Binding ToDetailCommand}" MenuType="WebSite" />
                                                 </base:View>
                                                 <base:View Value="{Binding WebSitesColSelectedData}" Condition="empty">
                                                     <base:EmptyData />
