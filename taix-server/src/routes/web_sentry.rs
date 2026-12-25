@@ -8,16 +8,18 @@ use axum::{
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::db_writer::WriteHandle;
 use crate::models::request::AddUrlBrowseTimeRequest;
+use crate::plugins::PluginState;
 
 pub struct SentryState {
     pub writer: WriteHandle,
     pub tx: broadcast::Sender<String>,
     pub web_favicons_dir: PathBuf,
     pub semaphore: Arc<Semaphore>,
+    pub plugin_state: Arc<PluginState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,28 +36,65 @@ struct WebBrowseData {
     active_time: i64,
 }
 
-pub fn router(state: Arc<SentryState>) -> Router {
+#[derive(Clone)]
+struct WsState {
+    sentry: Arc<SentryState>,
+    shutdown: watch::Receiver<bool>,
+}
+
+pub fn router(state: Arc<SentryState>, shutdown: watch::Receiver<bool>) -> Router {
     Router::new()
         .route("/TaiWebSentry", get(ws_handler))
-        .with_state(state)
+        .with_state(WsState {
+            sentry: state,
+            shutdown,
+        })
 }
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
-    State(state): State<Arc<SentryState>>,
+    State(ctx): State<WsState>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    let WsState { sentry, shutdown } = ctx;
+    ws.on_upgrade(move |socket| handle_socket(socket, sentry, shutdown))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<SentryState>) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<SentryState>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if *shutdown.borrow() {
+        return;
+    }
     let mut rx = state.tx.subscribe();
+
+    let sleeping = state
+        .plugin_state
+        .sleep_flag
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let initial = if sleeping { "sleep" } else { "wake" };
+    if socket.send(Message::Text(initial.to_string())).await.is_err() {
+        return;
+    }
 
     loop {
         tokio::select! {
+            _ = shutdown.changed() => {
+                if shutdown.has_changed().is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        if text == "ping" || text == "pong" {
+                        if text == "ping" {
+                            if socket.send(Message::Text("pong".to_string())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if text == "pong" {
                             continue;
                         }
 
@@ -83,7 +122,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<SentryState>) {
                 }
             }
             Ok(msg) = rx.recv() => {
-                let _ = socket.send(Message::Text(msg)).await;
+                if socket.send(Message::Text(msg)).await.is_err() {
+                    break;
+                }
             }
         }
     }

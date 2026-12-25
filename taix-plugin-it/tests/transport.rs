@@ -227,16 +227,16 @@ async fn start_server(data_dir: &Path, port: u16) -> anyhow::Result<ServerHandle
     let writer = taix_server::db_writer::DbWriter::start(pool.clone()).await?;
     let config_service = Arc::new(ConfigService::new(data_dir));
     let (web_enabled_tx, _rx) = tokio::sync::watch::channel(false);
+    let plugins_dir = data_dir.join("plugins");
+    let plugin_state = Arc::new(PluginState::init(&plugins_dir, data_dir).await?);
     let (tx, _rx2) = tokio::sync::broadcast::channel(64);
     let sentry_state = Arc::new(SentryState {
         writer: writer.clone(),
         tx,
         web_favicons_dir: data_dir.join("WebFavicons"),
         semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+        plugin_state: plugin_state.clone(),
     });
-
-    let plugins_dir = data_dir.join("plugins");
-    let plugin_state = Arc::new(PluginState::init(&plugins_dir, data_dir).await?);
 
     let app = taix_server::create_app(
         pool.clone(),

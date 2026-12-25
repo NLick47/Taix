@@ -99,14 +99,17 @@ async fn attach_members(
     if !q.with_members {
         return Ok(());
     }
-    let member_start = q.start.date().and_hms_opt(0, 0, 0).unwrap();
+    let member_start = q
+        .start
+        .date()
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| crate::error::AppError::Business("无效的成员查询开始时间".to_string()))?;
     let member_end = q
         .end
         .date()
         .succ_opt()
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .ok_or_else(|| crate::error::AppError::Business("结束日期超出支持范围".to_string()))?;
     let members = if is_app {
         CategorySummaryService::get_app_category_members(
             &state.pool,

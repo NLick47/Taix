@@ -13,7 +13,8 @@ pub async fn run(mut rx: watch::Receiver<bool>, sentry_state: Arc<SentryState>) 
         if is_enabled {
             match TcpListener::bind(ws_addr).await {
                 Ok(listener) => {
-                    let app = crate::routes::web_sentry::router(sentry_state.clone());
+                    let (sock_shutdown_tx, sock_shutdown_rx) = watch::channel(false);
+                    let app = crate::routes::web_sentry::router(sentry_state.clone(), sock_shutdown_rx);
                     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
                     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                         let _ = shutdown_rx.await;
@@ -39,6 +40,7 @@ pub async fn run(mut rx: watch::Receiver<bool>, sentry_state: Arc<SentryState>) 
                                 }
                             }
                             Err(_) => {
+                                let _ = sock_shutdown_tx.send(true);
                                 let _ = shutdown_tx.send(());
                                 let _ = server_handle.await;
                                 return;
@@ -46,6 +48,7 @@ pub async fn run(mut rx: watch::Receiver<bool>, sentry_state: Arc<SentryState>) 
                         }
                     }
 
+                    let _ = sock_shutdown_tx.send(true);
                     let _ = shutdown_tx.send(());
                     let _ = server_handle.await;
                     tracing::info!("WebSocket server stopped");

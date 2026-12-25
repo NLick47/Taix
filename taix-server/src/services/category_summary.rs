@@ -12,7 +12,10 @@ use crate::models::category_summary::{
 use crate::models::web::{WebSiteJoinCols, WebSiteModel, WEB_SITE_JOIN_COLS_SQL};
 use crate::services::config::ConfigService;
 use crate::services::web_data::get_excluded_site_ids;
-use crate::utils::{excluded_clause, in_clause, parse_timezone, tz_date_to_utc_range, tz_naive_to_utc};
+use crate::utils::{
+    excluded_clause, in_clause, parse_timezone, tz_date_to_utc_range, tz_naive_to_utc,
+    validate_date_range, validate_datetime_range,
+};
 use crate::bind_excluded;
 
 pub struct CategorySummaryService;
@@ -32,6 +35,12 @@ impl CategorySummaryService {
             "get_app_category_summary: cat={} start={} end={}",
             category_id, start, end
         );
+        validate_date_range(start, end)?;
+        if let (Some(ps), Some(pe)) = (prev_start, prev_end) {
+            if ps <= pe {
+                validate_date_range(ps, pe)?;
+            }
+        }
 
         let category_name: Option<String> =
             sqlx::query_scalar("SELECT Name FROM CategoryModels WHERE ID = ?")
@@ -106,6 +115,12 @@ impl CategorySummaryService {
             "get_web_category_summary: cat={} start={} end={}",
             category_id, start, end
         );
+        validate_date_range(start, end)?;
+        if let (Some(ps), Some(pe)) = (prev_start, prev_end) {
+            if ps <= pe {
+                validate_date_range(ps, pe)?;
+            }
+        }
 
         let category_name: Option<String> =
             sqlx::query_scalar("SELECT Name FROM WebSiteCategoryModels WHERE ID = ?")
@@ -172,6 +187,7 @@ impl CategorySummaryService {
         config_service: &ConfigService,
         with_models: bool,
     ) -> Result<Vec<CategoryMemberModel>, AppError> {
+        validate_datetime_range(start, end)?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_naive_to_utc(start, &tz);
         let utc_end = tz_naive_to_utc(end, &tz);
@@ -221,6 +237,7 @@ impl CategorySummaryService {
         config_service: &ConfigService,
         with_models: bool,
     ) -> Result<Vec<CategoryMemberModel>, AppError> {
+        validate_datetime_range(start, end)?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_naive_to_utc(start, &tz);
         let utc_end = tz_naive_to_utc(end, &tz);

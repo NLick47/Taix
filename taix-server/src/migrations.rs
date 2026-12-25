@@ -496,9 +496,16 @@ async fn split_localhost_sites(
             sep.push_unseparated(")");
             let moved = qb.build().execute(&mut **tx).await?.rows_affected();
             moved_logs += moved;
+
+            sqlx::query(
+                "UPDATE WebSiteModels SET Duration = COALESCE((SELECT SUM(Duration) FROM WebBrowseLogModels WHERE SiteId = ?), 0) WHERE ID = ?"
+            )
+            .bind(target_id)
+            .bind(target_id)
+            .execute(&mut **tx)
+            .await?;
         }
 
-        // 原站点若已无浏览日志则删除
         let remaining: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM WebBrowseLogModels WHERE SiteId = ?")
                 .bind(site_id)
@@ -510,6 +517,13 @@ async fn split_localhost_sites(
                 .execute(&mut **tx)
                 .await?;
             info!("web_localhost_split: 删除已清空的旧站点 {}", site_domain);
+        } else {
+            sqlx::query(
+                "UPDATE WebSiteModels SET Duration = COALESCE((SELECT SUM(Duration) FROM WebBrowseLogModels WHERE SiteId = WebSiteModels.ID), 0) WHERE ID = ?"
+            )
+            .bind(site_id)
+            .execute(&mut **tx)
+            .await?;
         }
     }
 

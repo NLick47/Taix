@@ -24,6 +24,8 @@ pub struct SseLoop {
     pub handlers: Arc<Handlers>,
     /// 防御性去重；至多一次由 server 投递游标保证
     seen_seq: Mutex<VecDeque<u64>>,
+    dispatch_lock: Mutex<()>,
+    refresh_lock: Mutex<()>,
     /// poll 降级据此启停
     sse_alive: Mutex<Instant>,
 }
@@ -41,6 +43,8 @@ impl SseLoop {
             ctx,
             handlers,
             seen_seq: Mutex::new(VecDeque::new()),
+            dispatch_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(()),
             sse_alive: Mutex::new(Instant::now()),
         }
     }
@@ -121,26 +125,18 @@ impl SseLoop {
                     tracing::debug!(target: "taix_plugin_sdk", "已处理指令 seq={} 已忽略", seq);
                     return;
                 }
-                if !self.mark_seen(seq) {
-                    tracing::debug!(target: "taix_plugin_sdk", "重复指令 seq={} 已忽略", seq);
-                    return;
-                }
                 let cmd = event["cmd"].as_str().unwrap_or_default().to_string();
                 let payload = event["data"].clone();
-                if let Some((_, handler)) = self.handlers.commands.iter().find(|(name, _)| *name == cmd) {
-                    tracing::info!(target: "taix_plugin_sdk", "执行指令 '{}' seq={}", cmd, seq);
-                    handler(&self.ctx, if payload.is_null() { None } else { Some(payload) });
-                } else {
-                    tracing::info!(target: "taix_plugin_sdk", "未注册的指令 '{}'（seq={}）已忽略", cmd, seq);
-                }
-                self.ctx.advance_seq(seq);
+                self.dispatch_command(&cmd, payload, seq);
             }
             Some("config") => {
                 if event["id"].as_str() != Some(self.ctx.id()) {
                     return;
                 }
-                if event["version"].as_u64() == Some(self.ctx.config_version()) {
-                    return;
+                if let Some(version) = event["version"].as_u64() {
+                    if version <= self.ctx.config_version() {
+                        return;
+                    }
                 }
                 self.refresh_config();
             }
@@ -154,9 +150,11 @@ impl SseLoop {
     }
 
     pub fn refresh_config(&self) {
+        let _guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
         match self.transport.get_config() {
             Ok((version, values)) => {
-                if version as u64 == self.ctx.config_version() {
+                let version = version as u64;
+                if version <= self.ctx.config_version() {
                     return;
                 }
                 tracing::info!(
@@ -165,13 +163,31 @@ impl SseLoop {
                     self.ctx.config_version(),
                     version
                 );
-                self.ctx.set_config(version as u64, values.clone());
+                self.ctx.set_config(version, values.clone());
                 self.notify_config_changed(&values);
             }
             Err(e) => {
                 tracing::warn!(target: "taix_plugin_sdk", "刷新配置失败: {:#}", e);
             }
         }
+    }
+
+    fn dispatch_command(&self, cmd: &str, payload: Value, seq: u64) {
+        let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= self.ctx.last_seq() {
+            return;
+        }
+        if !self.mark_seen(seq) {
+            tracing::debug!(target: "taix_plugin_sdk", "重复指令 seq={} 已忽略", seq);
+            return;
+        }
+        if let Some((_, handler)) = self.handlers.commands.iter().find(|(name, _)| *name == cmd) {
+            tracing::info!(target: "taix_plugin_sdk", "执行指令 '{}' seq={}", cmd, seq);
+            handler(&self.ctx, if payload.is_null() { None } else { Some(payload) });
+        } else {
+            tracing::info!(target: "taix_plugin_sdk", "未注册的指令 '{}'（seq={}）已忽略", cmd, seq);
+        }
+        self.ctx.advance_seq(seq);
     }
 
     pub fn notify_config_changed(&self, values: &Value) {
@@ -217,18 +233,10 @@ impl SseLoop {
                         if seq <= self.ctx.last_seq() {
                             continue;
                         }
-                        if !self.mark_seen(seq) {
-                            continue;
-                        }
                         let cmd = command["cmd"].as_str().unwrap_or_default().to_string();
                         let payload = command["data"].clone();
-                        if let Some((_, handler)) =
-                            self.handlers.commands.iter().find(|(name, _)| *name == cmd)
-                        {
-                            tracing::info!(target: "taix_plugin_sdk", "poll 降级消费指令 '{}'", cmd);
-                            handler(&self.ctx, if payload.is_null() { None } else { Some(payload) });
-                        }
-                        self.ctx.advance_seq(seq);
+                        tracing::info!(target: "taix_plugin_sdk", "poll 降级消费指令 '{}'", cmd);
+                        self.dispatch_command(&cmd, payload, seq);
                     }
                 }
                 Err(_) => {} // 仍不可达，下轮重试

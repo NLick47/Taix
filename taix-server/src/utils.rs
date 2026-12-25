@@ -1,6 +1,79 @@
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use std::sync::{OnceLock, RwLock};
+
+use crate::error::AppError;
+
+const MIN_QUERY_YEAR: i32 = 1900;
+const MAX_QUERY_YEAR: i32 = 2100;
+pub const MAX_QUERY_RANGE_DAYS: i64 = 3660;
+
+fn validate_date_bounds(date: NaiveDate) -> Result<(), AppError> {
+    let year = date.year();
+    if !(MIN_QUERY_YEAR..=MAX_QUERY_YEAR).contains(&year) {
+        return Err(AppError::Business(format!(
+            "日期超出支持范围（{}..={}）: {}",
+            MIN_QUERY_YEAR, MAX_QUERY_YEAR, date
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_date(date: NaiveDate) -> Result<(), AppError> {
+    validate_date_bounds(date)
+}
+
+pub fn validate_date_order(start: NaiveDate, end: NaiveDate) -> Result<(), AppError> {
+    validate_date_bounds(start)?;
+    validate_date_bounds(end)?;
+    if start > end {
+        return Err(AppError::Business("开始日期不能晚于结束日期".to_string()));
+    }
+    Ok(())
+}
+
+pub fn validate_date_range(start: NaiveDate, end: NaiveDate) -> Result<i64, AppError> {
+    validate_date_order(start, end)?;
+    let days = (end - start)
+        .num_days()
+        .checked_add(1)
+        .ok_or_else(|| AppError::Business("日期范围溢出".to_string()))?;
+    if days > MAX_QUERY_RANGE_DAYS {
+        return Err(AppError::Business(format!(
+            "日期范围不能超过 {} 天",
+            MAX_QUERY_RANGE_DAYS
+        )));
+    }
+    Ok(days)
+}
+
+pub fn validate_datetime_range(
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+) -> Result<(), AppError> {
+    validate_date_bounds(start.date())?;
+    validate_date_bounds(end.date())?;
+    if start > end {
+        return Err(AppError::Business("开始时间不能晚于结束时间".to_string()));
+    }
+    Ok(())
+}
+
+pub fn validate_month(month: NaiveDate) -> Result<NaiveDate, AppError> {
+    validate_date_bounds(month)?;
+    NaiveDate::from_ymd_opt(month.year(), month.month(), 1)
+        .ok_or_else(|| AppError::Business(format!("无效月份: {}", month)))
+}
+
+pub fn validate_year(year: i32) -> Result<(), AppError> {
+    if !(MIN_QUERY_YEAR..=MAX_QUERY_YEAR).contains(&year) {
+        return Err(AppError::Business(format!(
+            "年份超出支持范围（{}..={}）: {}",
+            MIN_QUERY_YEAR, MAX_QUERY_YEAR, year
+        )));
+    }
+    Ok(())
+}
 
 /// 解析 IANA 时区 ID。解析失败时回退到 UTC。
 pub fn parse_timezone(tz_id: &str) -> Tz {
@@ -70,7 +143,8 @@ fn resolve_local(tz: &Tz, naive: NaiveDateTime) -> chrono::DateTime<Tz> {
 /// 将指定时区的本地日期转换为 UTC 的 [00:00, 次日 00:00) 范围
 pub fn tz_date_to_utc_range(date: NaiveDate, tz: &Tz) -> (DateTime<Utc>, DateTime<Utc>) {
     let naive_start = date.and_hms_opt(0, 0, 0).unwrap();
-    let naive_end = date.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap();
+    let next = date.succ_opt().unwrap_or(date);
+    let naive_end = next.and_hms_opt(0, 0, 0).unwrap();
     (
         resolve_local(tz, naive_start).with_timezone(&Utc),
         resolve_local(tz, naive_end).with_timezone(&Utc),

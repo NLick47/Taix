@@ -162,8 +162,12 @@ actor SessionTracker {
         case .tracking(let app, _, let start, let startTick, let accumulatedMs, let lastPeriodicCheck, let sessionId):
             if now.timeIntervalSince(lastPeriodicCheck) >= tickInterval {
                 await saveSnapshot()
-                state = .tracking(app: app, window: nil, start: start, startTick: startTick, accumulatedMs: accumulatedMs, lastPeriodicCheck: now, sessionId: sessionId)
-                Logger.debug("Periodic checkpoint: \(app.name)")
+                if case .tracking(_, _, let currentStart, _, _, _, let currentSessionId) = state,
+                   currentStart == start,
+                   currentSessionId == sessionId {
+                    state = .tracking(app: app, window: nil, start: start, startTick: startTick, accumulatedMs: accumulatedMs, lastPeriodicCheck: now, sessionId: sessionId)
+                    Logger.debug("Periodic checkpoint: \(app.name)")
+                }
             }
         case .idle, .suspended:
             // 进入这两个状态时 flushFinal 已清过快照，1s 轮询不再重复删除

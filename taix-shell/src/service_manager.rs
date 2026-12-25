@@ -6,6 +6,7 @@ use crate::constants::default_data_dir;
 use crate::shutdown::Shutdown;
 
 const SUPERVISE_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct MonitorConfig {
@@ -143,7 +144,7 @@ impl ServiceManager {
                 crate::constants::SERVER_EXE_NAME,
                 build_data_dir_args(&self.data_dir),
             )
-            .with_shutdown_grace(Duration::from_secs(6)),
+            .with_shutdown_grace(SERVER_SHUTDOWN_GRACE),
             shutdown,
         );
 
@@ -250,21 +251,6 @@ impl ServiceManager {
                     "{}: found a pre-existing pid={} (likely orphaned by a previous shell); waiting for it to exit",
                     exe_name, pid
                 );
-                #[cfg(target_os = "windows")]
-                if let Ok(job) = &job {
-                    match job.assign_process(pid) {
-                        Ok(()) => tracing::info!(
-                            target: "taix_shell::service",
-                            "{}: adopted pid={} into this shell's job object",
-                            exe_name, pid
-                        ),
-                        Err(e) => tracing::warn!(
-                            target: "taix_shell::service",
-                            "{}: failed to adopt pid={} into job object ({:#}); it may outlive this shell",
-                            exe_name, pid, e
-                        ),
-                    }
-                }
                 loop {
                     if shutdown.is_requested() {
                         tracing::warn!(

@@ -92,9 +92,16 @@ fn materialize_icon_in(dir: &Path, id: &str, png: &[u8]) -> std::io::Result<Path
 
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{id}.png"));
-    let current = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if current != png.len() as u64 {
-        std::fs::write(&path, png)?;
+    let unchanged = std::fs::read(&path)
+        .map(|existing| existing == png)
+        .unwrap_or(false);
+    if !unchanged {
+        let tmp = dir.join(format!("{id}.png.tmp"));
+        std::fs::write(&tmp, png)?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&tmp, &path)?;
+        }
     }
     Ok(path)
 }
@@ -348,7 +355,29 @@ fn xml_escape(text: &str) -> String {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn file_uri(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
-    format!("file:///{}", text.trim_start_matches('/'))
+    let encode = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    };
+    if let Some(rest) = text.strip_prefix("//") {
+        let (host, share) = rest.split_once('/').unwrap_or((rest, ""));
+        if share.is_empty() {
+            format!("file://{}/", encode(host))
+        } else {
+            format!("file://{}/{}", encode(host), encode(share))
+        }
+    } else if text.starts_with('/') {
+        format!("file://{}", encode(&text))
+    } else {
+        format!("file:///{}", encode(&text))
+    }
 }
 
 /// 自己拼 XML 的原因：notify-rust 既给不了 appLogoOverride，也给不了 activationType/launch

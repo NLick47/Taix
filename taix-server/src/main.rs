@@ -31,6 +31,14 @@ fn main() {
 }
 
 async fn server_main() {
+    let _single_instance = match single_instance::try_acquire("Global\\TaixServerSingleInstance") {
+        Some(guard) => guard,
+        None => {
+            eprintln!("Another instance of taix-server is already running");
+            return;
+        }
+    };
+
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -59,9 +67,6 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
     let data_dir = parse_data_dir(&args);
-
-    let _single_instance = single_instance::try_acquire("Global\\TaixServerSingleInstance")
-        .ok_or_else(|| anyhow::anyhow!("Another instance of taix-server is already running"))?;
 
     let web_favicons_dir = if cfg!(target_os = "macos") {
         constants::default_data_dir().join("WebFavicons")
@@ -98,17 +103,18 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
 
     let (web_enabled_tx, web_enabled_rx) = tokio::sync::watch::channel(initial_web_enabled);
 
+    let plugins_dir = exe_dir.join(constants::PLUGINS_DIR_NAME);
+    let plugin_state =
+        Arc::new(plugins::PluginState::init(&plugins_dir, &data_dir).await?);
+
     let (tx, _rx) = broadcast::channel(constants::BROADCAST_CHANNEL_CAPACITY);
     let sentry_state = Arc::new(SentryState {
         writer: writer.clone(),
         tx,
         web_favicons_dir,
         semaphore: Arc::new(tokio::sync::Semaphore::new(constants::MAX_CONCURRENT_PIPE_CLIENTS)),
+        plugin_state: plugin_state.clone(),
     });
-
-    let plugins_dir = exe_dir.join(constants::PLUGINS_DIR_NAME);
-    let plugin_state =
-        Arc::new(plugins::PluginState::init(&plugins_dir, &data_dir).await?);
 
     let app = create_app(
         pool.clone(),

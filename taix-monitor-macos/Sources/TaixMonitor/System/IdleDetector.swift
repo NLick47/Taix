@@ -149,7 +149,7 @@ actor IdleDetector {
             return playing
         }
 
-        Logger.debug("Idle check: \(String(format: "%.1f", idleSeconds))s idle (threshold: \(config.inactiveThresholdSecs)s), audio: \(audioCache.map { $0 ? "playing" : "silent" } ?? "skipped"), gamepad: \(gamepadActive ? "active" : "inactive")")
+        Logger.debug("Idle check: \(String(format: "%.1f", idleSeconds))s idle (threshold: \(config.inactiveThresholdSecs)s), audio: \(audioPlaying() ? "playing" : "silent"), gamepad: \(gamepadActive ? "active" : "inactive")")
 
         // 检测锁屏/休眠恢复：idle 在单个 tick 内大幅跳变
         if let lastIdle = lastIdleTime, !isIdle {

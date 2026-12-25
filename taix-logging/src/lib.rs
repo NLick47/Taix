@@ -1,5 +1,5 @@
 ﻿use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -120,12 +120,11 @@ impl<'a> tracing::field::Visit for Visitor<'a> {
 }
 
 fn open_log(path: &std::path::Path, max_bytes: u64) -> Option<(std::fs::File, u64)> {
-    let mut file = OpenOptions::new().create(true).write(true).open(path).ok()?;
+    let file = OpenOptions::new().create(true).append(true).open(path).ok()?;
     let mut size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if max_bytes > 0 && size > max_bytes && file.set_len(0).is_ok() {
+    if max_bytes > 0 && size >= max_bytes && file.set_len(0).is_ok() {
         size = 0;
     }
-    file.seek(SeekFrom::End(0)).ok()?;
     Some((file, size))
 }
 
@@ -168,7 +167,6 @@ impl Writer {
                 let _ = f.flush();
                 let file = f.get_mut();
                 if file.set_len(0).is_ok() {
-                    let _ = file.seek(SeekFrom::Start(0));
                     self.size = 0;
                 }
             }
@@ -390,9 +388,7 @@ fn install_panic_hook(name: &str, log_dir: &std::path::Path, mode: PanicMode, ma
                         && size > 0
                         && size.saturating_add(buf.len() as u64) > max_log_bytes
                     {
-                        if f.set_len(0).is_ok() {
-                            let _ = f.seek(SeekFrom::Start(0));
-                        }
+                        let _ = f.set_len(0);
                     }
                     let _ = f.write_all(&buf); let _ = f.flush();
                 }

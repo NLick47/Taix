@@ -30,7 +30,7 @@ pub struct PluginSupervisor {
 struct DesiredCache {
     manifests: Arc<Vec<Arc<Installed>>>,
     enabled: Arc<HashMap<String, bool>>,
-    desired: Arc<HashMap<String, (Arc<Installed>, PathBuf)>>,
+    selected: Arc<Vec<Arc<Installed>>>,
 }
 
 impl PluginSupervisor {
@@ -93,7 +93,7 @@ impl PluginSupervisor {
             .unwrap_or_else(|| Arc::new(Vec::new()))
     }
 
-    fn desired(&self) -> Arc<HashMap<String, (Arc<Installed>, PathBuf)>> {
+    fn desired_selected(&self) -> Arc<Vec<Arc<Installed>>> {
         let enabled = self.read_enabled();
         let manifests = self.scan_cached();
         if let Ok(cache) = self.desired_cache.lock() {
@@ -101,22 +101,38 @@ impl PluginSupervisor {
                 if Arc::ptr_eq(&cached.manifests, &manifests)
                     && Arc::ptr_eq(&cached.enabled, &enabled)
                 {
-                    return Arc::clone(&cached.desired);
+                    return Arc::clone(&cached.selected);
                 }
             }
         }
+        let selected: Vec<Arc<Installed>> = manifests
+            .iter()
+            .filter(|installed| {
+                enabled
+                    .get(&installed.manifest.id)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let selected = Arc::new(selected);
+        if let Ok(mut cache) = self.desired_cache.lock() {
+            *cache = Some(DesiredCache {
+                manifests,
+                enabled,
+                selected: Arc::clone(&selected),
+            });
+        }
+        selected
+    }
 
+    fn desired(&self) -> Arc<HashMap<String, (Arc<Installed>, PathBuf)>> {
         let mut out = HashMap::new();
-        let mut all_resolved = true;
-        for installed in manifests.iter() {
+        for installed in self.desired_selected().iter() {
             let id = &installed.manifest.id;
-            if !enabled.get(id).copied().unwrap_or(false) {
-                continue;
-            }
             let dir = installed.dir();
             let entry = &installed.manifest.entry;
             let Some(entry_path) = resolve_entry(&dir, entry) else {
-                all_resolved = false;
                 let key = format!("entry|{}|{}", id, entry);
                 if log_once(&key) {
                     tracing::warn!(
@@ -138,17 +154,7 @@ impl PluginSupervisor {
             };
             out.insert(id.clone(), (Arc::clone(installed), entry_path));
         }
-        let desired = Arc::new(out);
-        if all_resolved {
-            if let Ok(mut cache) = self.desired_cache.lock() {
-                *cache = Some(DesiredCache {
-                    manifests: Arc::clone(&manifests),
-                    enabled: Arc::clone(&enabled),
-                    desired: Arc::clone(&desired),
-                });
-            }
-        }
-        desired
+        Arc::new(out)
     }
 
     fn reconcile(&self, running: &mut HashMap<String, RunningPlugin>) {

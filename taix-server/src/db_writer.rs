@@ -694,7 +694,13 @@ async fn process(
             tz_id,
             reply,
         } => {
-            finish!(DataService::clear_app_data(&mut *conn, app_id, month, &tz_id).await, reply);
+            finish_after!(
+                DataService::clear_app_data(&mut *conn, app_id, month, &tz_id).await,
+                reply,
+                async {
+                    crate::plugins::current::invalidate_today_seconds_cache();
+                }
+            );
         }
         WriteCmd::ClearRange {
             start,
@@ -702,7 +708,13 @@ async fn process(
             tz_id,
             reply,
         } => {
-            finish!(DataService::clear_range(&mut *conn, start, end, &tz_id).await, reply);
+            finish_after!(
+                DataService::clear_range(&mut *conn, start, end, &tz_id).await,
+                reply,
+                async {
+                    crate::plugins::current::invalidate_today_seconds_cache();
+                }
+            );
         }
         WriteCmd::CreateWebSiteCategory { data, reply } => {
             finish_after!(

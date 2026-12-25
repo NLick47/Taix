@@ -32,11 +32,12 @@ struct TaixNotify {
 
     static func main() {
         let argv = CommandLine.arguments
-        if argv.contains("--help") || argv.contains("-h") {
+        let control = argv.count == 2 ? argv[1] : nil
+        if control == "--help" || control == "-h" {
             print(usage)
             exit(0)
         }
-        if argv.contains("--status") {
+        if control == "--status" {
             guard Bundle.main.bundlePath.hasSuffix(".app") else {
                 print("unavailable")
                 exit(2)
@@ -53,7 +54,7 @@ struct TaixNotify {
             }
             dispatchMain()
         }
-        if argv.contains("--request") {
+        if control == "--request" {
             // 主动申请权限：插件启动/登录时调用，首次询问不再等到第一次提醒才弹。
             // 已有结论（允许/拒绝）时是空操作；给用户 10 分钟点击时间
             guard Bundle.main.bundlePath.hasSuffix(".app") else { exit(2) }

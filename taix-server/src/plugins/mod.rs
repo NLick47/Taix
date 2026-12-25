@@ -26,6 +26,7 @@ pub struct PluginState {
     manifests: tokio::sync::RwLock<Vec<manifest::Installed>>,
     last_scan_ms: AtomicU64,
     last_scan: std::sync::Mutex<Option<Arc<manifest::ScanFingerprint>>>,
+    rescan_lock: tokio::sync::Mutex<()>,
     pub registry: RwLock<PluginRegistry>,
     /// 写盘串行化，避免交错 rename
     pub registry_write: tokio::sync::Mutex<()>,
@@ -118,6 +119,7 @@ impl PluginState {
             manifests: tokio::sync::RwLock::new(manifests),
             last_scan_ms: AtomicU64::new(0),
             last_scan: std::sync::Mutex::new(Some(Arc::new(last_scan))),
+            rescan_lock: tokio::sync::Mutex::new(()),
             registry: RwLock::new(registry::load_or_default(data_dir).await?),
             registry_write: tokio::sync::Mutex::new(()),
             queues: Mutex::new(HashMap::new()),
@@ -237,6 +239,7 @@ impl PluginState {
     }
 
     pub async fn rescan(&self) {
+        let _guard = self.rescan_lock.lock().await;
         // mtime 先于扫描读取：扫描期间发生的安装会留下更新的 mtime，由下一拍兜住，不丢更新
         let plugins_dir = self.plugins_dir.clone();
         let (fingerprint, scanned) = match tokio::task::spawn_blocking(move || {

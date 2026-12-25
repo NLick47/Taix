@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 use tracing::{debug, info};
@@ -11,8 +11,9 @@ use crate::models::log::{
 };
 use crate::services::config::ConfigService;
 use crate::utils::{
-    excluded_clause, last_day_of_month, parse_timezone, tz_date_range_to_utc_date_range,
-    tz_date_to_utc_range, tz_naive_to_utc,
+    excluded_clause, last_day_of_month, parse_timezone, tz_date_to_utc_range,
+    tz_naive_to_utc, validate_date, validate_date_order, validate_date_range,
+    validate_datetime_range, validate_month, validate_year,
 };
 use crate::bind_excluded;
 
@@ -180,6 +181,169 @@ impl SessionJoinRow {
     }
 }
 
+async fn clear_app_time_range(
+    conn: &mut SqliteConnection,
+    app_id: Option<i64>,
+    start: NaiveDate,
+    end: NaiveDate,
+    tz: &chrono_tz::Tz,
+) -> Result<(), AppError> {
+    validate_date_order(start, end)?;
+    let utc_start = tz_date_to_utc_range(start, tz).0;
+    let utc_end = tz_date_to_utc_range(end, tz).1;
+    let first_utc = utc_start.date_naive();
+    let last_utc = (utc_end - Duration::seconds(1)).date_naive();
+
+    let deleted: Vec<(String, i64, i64)> = if let Some(app_id) = app_id {
+        sqlx::query_as(
+            "SELECT substr(DataTime, 1, 10), AppModelID, SUM(Time) FROM HoursLogModels \
+             WHERE DataTime >= ? AND DataTime < ? AND AppModelID = ? \
+             GROUP BY substr(DataTime, 1, 10), AppModelID",
+        )
+        .bind(utc_start)
+        .bind(utc_end)
+        .bind(app_id)
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT substr(DataTime, 1, 10), AppModelID, SUM(Time) FROM HoursLogModels \
+             WHERE DataTime >= ? AND DataTime < ? \
+             GROUP BY substr(DataTime, 1, 10), AppModelID",
+        )
+        .bind(utc_start)
+        .bind(utc_end)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+
+    if let Some(app_id) = app_id {
+        sqlx::query(
+            "DELETE FROM HoursLogModels WHERE AppModelID = ? AND DataTime >= ? AND DataTime < ?",
+        )
+        .bind(app_id)
+        .bind(utc_start)
+        .bind(utc_end)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ?")
+            .bind(utc_start)
+            .bind(utc_end)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    for (date_str, aid, secs) in deleted {
+        sqlx::query(
+            "UPDATE DailyLogModels SET Time = MAX(Time - ?, 0) \
+             WHERE Date = ? AND AppModelID = ?",
+        )
+        .bind(secs)
+        .bind(&date_str)
+        .bind(aid)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    if let Some(app_id) = app_id {
+        sqlx::query(
+            "DELETE FROM DailyLogModels WHERE Date >= ? AND Date <= ? AND AppModelID = ? AND Time <= 0",
+        )
+        .bind(first_utc)
+        .bind(last_utc)
+        .bind(app_id)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM DailyLogModels WHERE Date >= ? AND Date <= ? AND Time <= 0",
+        )
+        .bind(first_utc)
+        .bind(last_utc)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    let mut utc_date = first_utc;
+    loop {
+        let day_start = DateTime::<Utc>::from_naive_utc_and_offset(
+            utc_date.and_hms_opt(0, 0, 0).unwrap(),
+            Utc,
+        );
+        let day_end = day_start + Duration::days(1);
+        if day_start >= utc_start && day_end <= utc_end {
+            if let Some(app_id) = app_id {
+                sqlx::query("DELETE FROM DailyLogModels WHERE Date = ? AND AppModelID = ?")
+                    .bind(utc_date)
+                    .bind(app_id)
+                    .execute(&mut *conn)
+                    .await?;
+            } else {
+                sqlx::query("DELETE FROM DailyLogModels WHERE Date = ?")
+                    .bind(utc_date)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+        if utc_date == last_utc {
+            break;
+        }
+        utc_date = utc_date
+            .succ_opt()
+            .ok_or_else(|| AppError::Business("日期范围溢出".to_string()))?;
+    }
+
+    if let Some(app_id) = app_id {
+        sqlx::query("DELETE FROM AppSessions WHERE AppModelID = ? AND EndTime > ? AND StartTime < ?")
+            .bind(app_id)
+            .bind(utc_start)
+            .bind(utc_end)
+            .execute(&mut *conn)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM AppSessions WHERE EndTime > ? AND StartTime < ?")
+            .bind(utc_start)
+            .bind(utc_end)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    let start_ts = utc_start.timestamp();
+    let end_ts = utc_end.timestamp();
+    if let Some(app_id) = app_id {
+        let process_name: Option<String> =
+            sqlx::query_scalar("SELECT Name FROM AppModels WHERE ID = ?")
+                .bind(app_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(process_name) = process_name {
+            sqlx::query(
+                "DELETE FROM AppDurationRequests WHERE ProcessName = ? \
+                 AND CAST(strftime('%s', StartDateTime) AS INTEGER) + Duration > ? \
+                 AND CAST(strftime('%s', StartDateTime) AS INTEGER) < ?",
+            )
+            .bind(&process_name)
+            .bind(start_ts)
+            .bind(end_ts)
+            .execute(&mut *conn)
+            .await?;
+        }
+    } else {
+        sqlx::query(
+            "DELETE FROM AppDurationRequests \
+             WHERE CAST(strftime('%s', StartDateTime) AS INTEGER) + Duration > ? \
+             AND CAST(strftime('%s', StartDateTime) AS INTEGER) < ?",
+        )
+        .bind(start_ts)
+        .bind(end_ts)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    Ok(())
+}
+
 impl DataService {
     /// 今日总时长 + 按进程 + 按分类；插件与界面共用，口径只在这里实现。
     /// 已结算会话按「与今日的重叠部分」计入（跨 0 点自动拆分）；
@@ -296,7 +460,7 @@ impl DataService {
         let offset = if skip > 0 { skip } else { 0 };
 
         let tz = parse_timezone(tz_id);
-        let days = (end - start).num_days() + 1;
+        let days = validate_date_range(start, end)?;
 
         // 小范围（≤31天）：从 HoursLogModels 精确查询，SQL 层过滤排除应用
         // 大范围（>31天）：从 DailyLogModels 查询，SQL 层过滤排除应用
@@ -325,7 +489,12 @@ impl DataService {
             .fetch_all(pool)
             .await?
         } else {
-            let (utc_start, utc_end) = tz_date_range_to_utc_date_range(start, end, &tz);
+            let (utc_start_dt, utc_end_exclusive) = (
+                tz_date_to_utc_range(start, &tz).0,
+                tz_date_to_utc_range(end, &tz).1,
+            );
+            let utc_start = utc_start_dt.date_naive();
+            let utc_end = (utc_end_exclusive - Duration::seconds(1)).date_naive();
 
             let sql = format!(
                 "SELECT d.AppModelID, SUM(d.Time) AS total, {cols} \
@@ -387,10 +556,11 @@ impl DataService {
             app_id, month
         );
         let tz = parse_timezone(tz_id);
-        let month_start = NaiveDate::from_ymd_opt(month.year(), month.month(), 1).unwrap();
-        let month_end_day = last_day_of_month(month.year(), month.month());
-        let month_end =
-            NaiveDate::from_ymd_opt(month.year(), month.month(), month_end_day).unwrap();
+        let month_start = validate_month(month)?;
+        validate_year(month_start.year())?;
+        let month_end_day = last_day_of_month(month_start.year(), month_start.month());
+        let month_end = NaiveDate::from_ymd_opt(month_start.year(), month_start.month(), month_end_day)
+            .ok_or_else(|| AppError::Business(format!("无效月份: {}", month)))?;
         let utc_start = tz_date_to_utc_range(month_start, &tz).0;
         let utc_end = tz_date_to_utc_range(month_end, &tz).1;
 
@@ -438,37 +608,33 @@ impl DataService {
         tz_id: &str,
     ) -> Result<(), AppError> {
         info!("clear_app_data: app_id={} month={:?}", app_id, month);
+        let tz = parse_timezone(tz_id);
         if let Some(month) = month {
-            let tz = parse_timezone(tz_id);
-            let month_start = NaiveDate::from_ymd_opt(month.year(), month.month(), 1).unwrap();
-            let month_end_day = last_day_of_month(month.year(), month.month());
+            let month_start = validate_month(month)?;
+            validate_year(month_start.year())?;
+            let month_end_day = last_day_of_month(month_start.year(), month_start.month());
             let month_end =
-                NaiveDate::from_ymd_opt(month.year(), month.month(), month_end_day).unwrap();
-            let (utc_start, utc_end) = tz_date_range_to_utc_date_range(month_start, month_end, &tz);
-
-            sqlx::query(
-                "DELETE FROM DailyLogModels WHERE AppModelID = ? AND Date >= ? AND Date <= ?",
-            )
-            .bind(app_id)
-            .bind(utc_start)
-            .bind(utc_end)
-            .execute(&mut *conn)
-            .await?;
-
-            // 按月删除 HoursLogModels：先把本地月份范围转 UTC，再删除
-            let s = tz_date_to_utc_range(month_start, &tz);
-            let e = tz_date_to_utc_range(month_end, &tz);
-            let (utc_start, utc_end) = (s.0, e.1);
-
-            sqlx::query(
-                "DELETE FROM HoursLogModels WHERE AppModelID = ? AND DataTime >= ? AND DataTime <= ?"
-            )
-            .bind(app_id)
-            .bind(utc_start)
-            .bind(utc_end)
-            .execute(&mut *conn)
-            .await?;
+                NaiveDate::from_ymd_opt(month_start.year(), month_start.month(), month_end_day)
+                    .ok_or_else(|| AppError::Business(format!("无效月份: {}", month)))?;
+            clear_app_time_range(conn, Some(app_id), month_start, month_end, &tz).await?;
         } else {
+            sqlx::query("DELETE FROM AppSessions WHERE AppModelID = ?")
+                .bind(app_id)
+                .execute(&mut *conn)
+                .await?;
+
+            let process_name: Option<String> =
+                sqlx::query_scalar("SELECT Name FROM AppModels WHERE ID = ?")
+                    .bind(app_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if let Some(process_name) = process_name {
+                sqlx::query("DELETE FROM AppDurationRequests WHERE ProcessName = ?")
+                    .bind(&process_name)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+
             sqlx::query("DELETE FROM DailyLogModels WHERE AppModelID = ?")
                 .bind(app_id)
                 .execute(&mut *conn)
@@ -482,7 +648,7 @@ impl DataService {
 
         // 统一重算 TotalTime，避免按月清除后 TotalTime 与日志表不一致
         sqlx::query(
-            "UPDATE AppModels SET TotalTime = (SELECT COALESCE(SUM(Time), 0) FROM DailyLogModels WHERE AppModelID = ?) WHERE ID = ?"
+            "UPDATE AppModels SET TotalTime = (SELECT COALESCE(SUM(Time), 0) FROM DailyLogModels WHERE AppModelID = ?) WHERE ID = ?",
         )
         .bind(app_id)
         .bind(app_id)
@@ -499,23 +665,8 @@ impl DataService {
         tz_id: &str,
     ) -> Result<(), AppError> {
         info!("clear_range: start={} end={}", start, end);
-
         let tz = parse_timezone(tz_id);
-        let (utc_start, utc_end) = tz_date_range_to_utc_date_range(start, end, &tz);
-        sqlx::query("DELETE FROM DailyLogModels WHERE Date >= ? AND Date <= ?")
-            .bind(utc_start)
-            .bind(utc_end)
-            .execute(&mut *conn)
-            .await?;
-
-        let s = tz_date_to_utc_range(start, &tz);
-        let e = tz_date_to_utc_range(end, &tz);
-        let (utc_start, utc_end) = (s.0, e.1);
-        sqlx::query("DELETE FROM HoursLogModels WHERE DataTime >= ? AND DataTime < ?")
-            .bind(utc_start)
-            .bind(utc_end)
-            .execute(&mut *conn)
-            .await?;
+        clear_app_time_range(conn, None, start, end, &tz).await?;
 
         // 重算所有 App 的 TotalTime，避免按日期范围清除后总计虚高
         // 使用 JOIN + GROUP BY 替代 correlated subquery，提升大范围清除性能
@@ -524,7 +675,6 @@ impl DataService {
             SELECT a.ID, COALESCE(SUM(d.Time), 0)
             FROM AppModels a
             LEFT JOIN DailyLogModels d ON a.ID = d.AppModelID
-            WHERE a.TotalTime > 0
             GROUP BY a.ID
             "#,
         )
@@ -549,6 +699,7 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<HoursLogModel>, AppError> {
         debug!("get_time_range_log_list: time={}", time);
+        validate_date(time.date())?;
         let tz = parse_timezone(tz_id);
         // 按本地小时区间取整点 UTC 桶 半小时时区和 DST 回拨不漏
         let local_hour_start = NaiveDateTime::new(
@@ -591,6 +742,7 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<HoursLogModel>, AppError> {
         debug!("get_hours_range_log_list: start={} end={}", start, end);
+        validate_datetime_range(start, end)?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_naive_to_utc(start, &tz);
         let utc_end = tz_naive_to_utc(end, &tz);
@@ -622,6 +774,7 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<f64>, AppError> {
         debug!("get_range_total_data: start={} end={}", start, end);
+        let days = validate_date_range(start, end)?;
         let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = (
@@ -641,7 +794,6 @@ impl DataService {
             }
             Ok(result)
         } else {
-            let days = (end - start).num_days() + 1;
             let mut result = vec![0.0; days as usize];
             for (utc_dt, total) in rows {
                 let local_date = utc_dt.with_timezone(&tz).date_naive();
@@ -661,6 +813,7 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<f64>, AppError> {
         debug!("get_month_total_data: year={}", year);
+        validate_year(year.year())?;
         let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let year_start = NaiveDate::from_ymd_opt(year.year(), 1, 1).unwrap();
@@ -691,6 +844,7 @@ impl DataService {
             "get_date_range_app_count: start={} end={} tz={}",
             start, end, tz_id
         );
+        validate_date_range(start, end)?;
         let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_date_to_utc_range(start, &tz).0;
@@ -717,6 +871,7 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_category_hours_data: date={}", date);
+        validate_date(date)?;
         let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = tz_date_to_utc_range(date, &tz);
@@ -741,13 +896,13 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_category_range_data: start={} end={}", start, end);
+        let days = validate_date_range(start, end)?;
         let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_date_to_utc_range(start, &tz).0;
         let utc_end = tz_date_to_utc_range(end, &tz).1;
         let rows = load_category_time_rows(pool, utc_start, utc_end, &excluded_vec).await?;
 
-        let days = (end - start).num_days() + 1;
         let mut map: HashMap<i64, Vec<f64>> = HashMap::new();
         for (cat_id, utc_dt, total) in rows {
             let local_date = utc_dt.with_timezone(&tz).date_naive();
@@ -769,6 +924,7 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_category_year_data: date={}", date);
+        validate_year(date.year())?;
         let excluded_vec = config_service.excluded_app_ids(pool).await?;
         let tz = parse_timezone(tz_id);
         let year_start = NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap();
@@ -796,6 +952,7 @@ impl DataService {
         tz_id: &str,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_app_day_data: app_id={} date={}", app_id, date);
+        validate_date(date)?;
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = tz_date_to_utc_range(date, &tz);
 
@@ -840,6 +997,7 @@ impl DataService {
             "get_app_range_data: app_id={} start={} end={}",
             app_id, start, end
         );
+        let days = validate_date_range(start, end)?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_date_to_utc_range(start, &tz).0;
         let utc_end = tz_date_to_utc_range(end, &tz).1;
@@ -857,7 +1015,6 @@ impl DataService {
         .fetch_all(pool)
         .await?;
 
-        let days = (end - start).num_days() + 1;
         let mut values = vec![0.0; days as usize];
 
         for (utc_dt, time) in rows {
@@ -882,6 +1039,7 @@ impl DataService {
         tz_id: &str,
     ) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_app_year_data: app_id={} date={}", app_id, date);
+        validate_year(date.year())?;
         let tz = parse_timezone(tz_id);
         let year_start = NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap();
         let year_end = NaiveDate::from_ymd_opt(date.year(), 12, 31).unwrap();
@@ -927,6 +1085,7 @@ impl DataService {
     ) -> Result<ExportDataResult, AppError> {
         info!("get_export_data: start={} end={}", start, end);
         const MAX_EXPORT_DAYS: i64 = 366;
+        validate_date_order(start, end)?;
         let days = (end - start).num_days() + 1;
         if days > MAX_EXPORT_DAYS {
             return Err(AppError::Business(format!(
@@ -1034,6 +1193,7 @@ impl DataService {
         config_service: &ConfigService,
     ) -> Result<Vec<AppSessionModel>, AppError> {
         debug!("get_app_sessions: start={} end={}", start, end);
+        validate_datetime_range(start, end)?;
         let tz = parse_timezone(tz_id);
         let utc_start = tz_naive_to_utc(start, &tz);
         let utc_end = tz_naive_to_utc(end, &tz);
@@ -1165,6 +1325,127 @@ fn merge_and_filter_sessions(sessions: Vec<AppSessionModel>) -> Vec<AppSessionMo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inverted_range_is_rejected() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::run(&pool, "UTC").await.unwrap();
+        let config = ConfigService::new(&std::env::temp_dir());
+        let start = NaiveDate::from_ymd_opt(2026, 1, 3).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let err = DataService::get_range_total_data(&pool, start, end, "UTC", &config)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Business(_)));
+        let err = DataService::get_app_range_data(&pool, 1, start, end, "UTC")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Business(_)));
+    }
+
+    #[tokio::test]
+    async fn clear_range_keeps_adjacent_day_and_clears_sessions() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::run(&pool, "UTC").await.unwrap();
+        sqlx::query("INSERT INTO AppModels (Name, CategoryID, TotalTime) VALUES ('TestApp', 1, 300)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let app_id: i64 = sqlx::query_scalar("SELECT ID FROM AppModels WHERE Name = 'TestApp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let day1 = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let day2 = NaiveDate::from_ymd_opt(2026, 6, 2).unwrap();
+        let h1 = day1.and_hms_opt(10, 0, 0).unwrap().and_utc();
+        let h2 = day2.and_hms_opt(10, 0, 0).unwrap().and_utc();
+        for (date, h, time) in [(day1, h1, 100_i64), (day2, h2, 200_i64)] {
+            sqlx::query("INSERT INTO DailyLogModels (Date, AppModelID, Time) VALUES (?, ?, ?)")
+                .bind(date)
+                .bind(app_id)
+                .bind(time)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO HoursLogModels (DataTime, AppModelID, Time) VALUES (?, ?, ?)")
+                .bind(h)
+                .bind(app_id)
+                .bind(time)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO AppSessions (AppModelID, StartTime, EndTime, Duration) VALUES (?, ?, ?, ?)")
+                .bind(app_id)
+                .bind(h)
+                .bind(h + Duration::seconds(time))
+                .bind(time)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO AppDurationRequests (SessionId, ProcessName, StartDateTime, Duration) VALUES ('d1', 'TestApp', ?, 100), ('d2', 'TestApp', ?, 200)")
+            .bind(h1.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .bind(h2.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            DataService::clear_range(&mut conn, day1, day1, "UTC")
+                .await
+                .unwrap();
+        }
+
+        let daily2: i64 = sqlx::query_scalar(
+            "SELECT Time FROM DailyLogModels WHERE AppModelID = ? AND Date = ?",
+        )
+        .bind(app_id)
+        .bind(day2)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(daily2, 200);
+        let daily1: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM DailyLogModels WHERE AppModelID = ? AND Date = ?",
+        )
+        .bind(app_id)
+        .bind(day1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(daily1, 0);
+        let hours2: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM HoursLogModels WHERE AppModelID = ? AND DataTime >= ?",
+        )
+        .bind(app_id)
+        .bind(h2)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(hours2, 1);
+        let total: i64 = sqlx::query_scalar("SELECT TotalTime FROM AppModels WHERE ID = ?")
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 200);
+        let sessions: Vec<(String,)> = sqlx::query_as("SELECT StartTime FROM AppSessions ORDER BY StartTime")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        let requests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM AppDurationRequests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(requests, 1);
+    }
 
     #[tokio::test]
     async fn today_summary_clips_sessions_crossing_midnight() {

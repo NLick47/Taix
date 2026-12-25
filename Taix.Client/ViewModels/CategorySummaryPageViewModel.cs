@@ -463,7 +463,7 @@ public class CategorySummaryPageViewModel : ModelBase
         // 每次进入页面重置到今日，避免上次浏览的历史日期残留
         SelectedDate = DateTime.Today;
 
-        await BuildCategoryChipsAsync().ConfigureAwait(false);
+        await BuildCategoryChipsAsync();
         // LoadAsync 的前段会在 UI 线程外写可观察属性，必须保持在 UI 线程上执行
         await LoadAsync();
     }

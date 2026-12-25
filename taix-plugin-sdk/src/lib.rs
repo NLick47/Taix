@@ -5,7 +5,7 @@ mod sse;
 mod state;
 mod transport;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +87,9 @@ impl PluginApp {
     }
 
     pub fn run_with_args(self, args: &[String]) -> anyhow::Result<()> {
-        // 先起日志：启动期错误（参数、单实例锁）也要落盘
+        let _single = SingleInstance::acquire(&self.id)
+            .context("获取插件单实例锁失败")?;
+
         let _logging = taix_logging::init(
             &format!("taix-plugin-{}", self.id),
             "info",
@@ -106,8 +108,6 @@ impl PluginApp {
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string())
         );
 
-        let _single = SingleInstance::acquire(&self.id)
-            .context("获取插件单实例锁失败")?;
         tracing::info!(target: "taix_plugin_sdk", "单实例锁已就绪 id={}", self.id);
 
         let transport = Transport::new(&opts.server_url, &self.id);
@@ -123,36 +123,54 @@ impl PluginApp {
         wait_for_initial_config(&sse, &ctx);
 
         let sse_thread = Arc::clone(&sse);
-        std::thread::Builder::new()
-            .name("sse".into())
-            .spawn(move || sse_thread.run_forever())?;
+        let mut workers: Vec<(&'static str, std::thread::JoinHandle<()>)> = Vec::new();
+        workers.push((
+            "sse",
+            std::thread::Builder::new()
+                .name("sse".into())
+                .spawn(move || sse_thread.run_forever())?,
+        ));
 
         let poll_thread = Arc::clone(&sse);
-        std::thread::Builder::new()
-            .name("poll-fallback".into())
-            .spawn(move || poll_thread.run_poll_fallback())?;
+        workers.push((
+            "poll-fallback",
+            std::thread::Builder::new()
+                .name("poll-fallback".into())
+                .spawn(move || poll_thread.run_poll_fallback())?,
+        ));
 
         if let Some((interval, tick_handler)) = handlers.tick.clone() {
             let tick_ctx = ctx.clone();
-            std::thread::Builder::new()
-                .name("tick".into())
-                .spawn(move || loop {
-                    tick_handler(&tick_ctx);
-                    std::thread::sleep(interval);
-                })?;
+            workers.push((
+                "tick",
+                std::thread::Builder::new()
+                    .name("tick".into())
+                    .spawn(move || loop {
+                        tick_handler(&tick_ctx);
+                        std::thread::sleep(interval);
+                    })?,
+            ));
         }
 
         // 状态存活心跳：server 端超过 90s 没收到上报会按「未上报」处理，插件不必自己实现
         let heartbeat_ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("state-heartbeat".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-                heartbeat_ctx.heartbeat_state();
-            })?;
+        workers.push((
+            "state-heartbeat",
+            std::thread::Builder::new()
+                .name("state-heartbeat".into())
+                .spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    heartbeat_ctx.heartbeat_state();
+                })?,
+        ));
 
         loop {
-            std::thread::park();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            for (name, handle) in &workers {
+                if handle.is_finished() {
+                    bail!("插件后台线程 '{}' 异常退出", name);
+                }
+            }
         }
     }
 }

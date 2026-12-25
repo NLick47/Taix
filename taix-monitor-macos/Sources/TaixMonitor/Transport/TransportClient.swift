@@ -393,20 +393,45 @@ actor TransportClient {
             throw TransportError.socketCreationFailed
         }
 
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var sendTimeout = timeval()
+        sendTimeout.tv_sec = 1
+        sendTimeout.tv_usec = 0
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let originalFlags = fcntl(fd, F_GETFL, 0)
+        if originalFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, originalFlags | O_NONBLOCK)
+        }
+
         let result = withUnsafePointer(to: &address) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { addrPtr in
                 Darwin.connect(fd, addrPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
 
-        guard result == 0 else {
+        var connected = result == 0
+        if !connected && errno == EINPROGRESS {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            if poll(&pfd, 1, 2000) > 0 {
+                var socketError: Int32 = 0
+                var errorLen = socklen_t(MemoryLayout<Int32>.size)
+                if getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen) == 0,
+                   socketError == 0 {
+                    connected = true
+                }
+            }
+        }
+        if originalFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, originalFlags)
+        }
+
+        guard connected else {
             close(fd)
             Logger.error("Socket connection failed to \(socketPath)")
             throw TransportError.connectionFailed
         }
-
-        var noSigPipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         self.fileDescriptor = fd
         Logger.info("Socket connected successfully")

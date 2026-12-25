@@ -19,7 +19,10 @@ use crate::services::web_domain::{
     clean_title, extract_domain, extract_site_name, host_without_port,
     is_loopback_site_domain, is_placeholder_site_title,
 };
-use crate::utils::{excluded_clause, parse_timezone, tz_date_to_utc_range, tz_naive_to_utc};
+use crate::utils::{
+    excluded_clause, parse_timezone, tz_date_to_utc_range, tz_naive_to_utc,
+    validate_date_order, validate_date_range, validate_datetime_range,
+};
 use crate::bind_excluded;
 
 static WEB_CATEGORY_CACHE: std::sync::OnceLock<RwLock<Option<Arc<Vec<WebSiteCategoryModel>>>>> = std::sync::OnceLock::new();
@@ -560,6 +563,7 @@ impl WebDataService {
             .execute(&mut *conn)
             .await?;
         } else if let (Some(start), Some(end)) = (start, end) {
+            validate_date_order(start, end)?;
             let tz = parse_timezone(tz_id);
             let (utc_start, utc_end) = (
                 tz_date_to_utc_range(start, &tz).0,
@@ -580,6 +584,7 @@ impl WebDataService {
 
     pub async fn get_date_range_web_site_list(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, take: i64, skip: i64, is_time: bool, tz_id: &str, config_service: &ConfigService) -> Result<Vec<WebSiteModel>, AppError> {
         debug!("get_date_range_web_site_list: start={} end={} take={} skip={} is_time={}", start, end, take, skip, is_time);
+        validate_datetime_range(start, end)?;
         // 半开区间 小时跨到下一整点 天跨到次日 0 点 回拨小时不漏
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = if is_time {
@@ -648,6 +653,7 @@ impl WebDataService {
 
     pub async fn get_categories_statistics(pool: &SqlitePool, start: NaiveDate, end: NaiveDate, tz_id: &str, config_service: &ConfigService) -> Result<Vec<InfrastructureDataModel>, AppError> {
         debug!("get_categories_statistics: start={} end={}", start, end);
+        validate_date_range(start, end)?;
         let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
 
         let tz = parse_timezone(tz_id);
@@ -699,6 +705,7 @@ impl WebDataService {
 
     pub async fn get_browse_data_statistics(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, site_id: i64, tz_id: &str, config_service: &ConfigService) -> Result<Vec<InfrastructureDataModel>, AppError> {
         debug!("get_browse_data_statistics: start={} end={} site_id={}", start, end, site_id);
+        validate_datetime_range(start, end)?;
         let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
 
         let tz = parse_timezone(tz_id);
@@ -768,6 +775,7 @@ impl WebDataService {
 
     pub async fn get_browse_data_by_category_statistics(pool: &SqlitePool, start: NaiveDate, end: NaiveDate, tz_id: &str, config_service: &ConfigService) -> Result<Vec<ColumnDataModel>, AppError> {
         debug!("get_browse_data_by_category_statistics: start={} end={}", start, end);
+        validate_date_range(start, end)?;
         let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
 
         let tz = parse_timezone(tz_id);
@@ -872,6 +880,7 @@ impl WebDataService {
         tz_id: &str,
         config_service: &ConfigService,
     ) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, Vec<i64>), AppError> {
+        validate_datetime_range(start, end)?;
         let excluded_site_ids = get_excluded_site_ids(pool, config_service).await?;
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = (
@@ -988,6 +997,7 @@ impl WebDataService {
     #[allow(non_snake_case)]
     pub async fn get_browse_log_list(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, site_id: i64, tz_id: &str, config_service: &ConfigService) -> Result<Vec<WebBrowseLogModel>, AppError> {
         debug!("get_browse_log_list: start={} end={} site_id={}", start, end, site_id);
+        validate_datetime_range(start, end)?;
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = (
             tz_date_to_utc_range(start.date(), &tz).0,
@@ -1090,6 +1100,7 @@ impl WebDataService {
 
     pub async fn get_web_site_log_list(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, tz_id: &str, config_service: &ConfigService) -> Result<Vec<WebSiteModel>, AppError> {
         debug!("get_web_site_log_list: start={} end={}", start, end);
+        validate_datetime_range(start, end)?;
         let tz = parse_timezone(tz_id);
         let (utc_start, utc_end) = (
             tz_date_to_utc_range(start.date(), &tz).0,
@@ -1122,6 +1133,7 @@ impl WebDataService {
     pub async fn get_web_export_data(pool: &SqlitePool, start: NaiveDateTime, end: NaiveDateTime, tz_id: &str, config_service: &ConfigService) -> Result<crate::models::web::WebExportDataResult, AppError> {
         info!("get_web_export_data: start={} end={}", start, end);
         const MAX_EXPORT_DAYS: i64 = 366;
+        validate_datetime_range(start, end)?;
         let days = (end.date() - start.date()).num_days() + 1;
         if days > MAX_EXPORT_DAYS {
             return Err(AppError::Business(format!("导出范围不能超过 {} 天", MAX_EXPORT_DAYS)));
@@ -1369,15 +1381,25 @@ pub(crate) async fn save_icon(
     let has_filepath = tokio::fs::try_exists(&filepath).await.unwrap_or(false);
     let has_png = tokio::fs::try_exists(&png_filepath).await.unwrap_or(false);
     if has_filepath || has_png {
-        // 文件已在但 DB 写入可能曾失败：补写 IconFile，避免永久缺失图标记录
-        let recorded: Option<Option<String>> =
+        let site_recorded: Option<Option<String>> =
             sqlx::query_scalar("SELECT IconFile FROM WebSiteModels WHERE ID = ?")
                 .bind(site_id)
                 .fetch_optional(read_pool)
                 .await
                 .ok();
-        let recorded = recorded.flatten().is_some_and(|v| !v.is_empty());
-        if !recorded {
+        let url_recorded: Option<Option<String>> =
+            sqlx::query_scalar("SELECT IconFile FROM WebUrlModels WHERE ID = ?")
+                .bind(url_id)
+                .fetch_optional(read_pool)
+                .await
+                .ok();
+        let has_site_icon = site_recorded
+            .flatten()
+            .is_some_and(|v| !v.is_empty());
+        let has_url_icon = url_recorded
+            .flatten()
+            .is_some_and(|v| !v.is_empty());
+        if !has_site_icon || !has_url_icon {
             let existing_relative = if has_filepath {
                 relative_path.clone()
             } else {
