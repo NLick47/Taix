@@ -96,13 +96,145 @@ fn append_log(log: Signal<String>, line: &str) {
     });
 }
 
-fn app_icon() -> IconSource {
-    if let Ok(img) = Image::from_png_bytes(APP_ICON_PNG) {
-        if let Some(icon) = WindowIcon::from_rgba(img.width(), img.height(), img.to_rgba()) {
-            return icon.into();
+#[link(name = "user32")]
+extern "system" {
+    fn GetDpiForSystem() -> u32;
+}
+
+fn system_dpi() -> u32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 {
+        96
+    } else {
+        dpi
+    }
+}
+
+fn load_app_icon() -> Option<(u32, Vec<u8>)> {
+    let img = Image::from_png_bytes(APP_ICON_PNG).ok()?;
+    let size = img.width();
+    if size == 0 || size != img.height() {
+        return None;
+    }
+    Some((size, img.to_rgba()))
+}
+
+fn resample_icon(src_size: u32, src: &[u8], dst_size: u32) -> Vec<u8> {
+    if src_size == 0
+        || dst_size == 0
+        || src.len() != (src_size as usize * src_size as usize * 4)
+    {
+        return Vec::new();
+    }
+    if src_size == dst_size {
+        return src.to_vec();
+    }
+
+    let mut premul = Vec::with_capacity((src_size * src_size) as usize);
+    for px in src.chunks_exact(4) {
+        let a = px[3] as f32;
+        premul.push([px[0] as f32 * a, px[1] as f32 * a, px[2] as f32 * a, a]);
+    }
+
+    let mut out = Vec::with_capacity((dst_size * dst_size * 4) as usize);
+    if dst_size < src_size {
+        let scale = src_size as f32 / dst_size as f32;
+        for dy in 0..dst_size {
+            let y0 = dy as f32 * scale;
+            let y1 = (dy + 1) as f32 * scale;
+            let sy0 = y0.floor() as u32;
+            let sy1 = (y1.ceil() as u32).min(src_size);
+            for dx in 0..dst_size {
+                let x0 = dx as f32 * scale;
+                let x1 = (dx + 1) as f32 * scale;
+                let sx0 = x0.floor() as u32;
+                let sx1 = (x1.ceil() as u32).min(src_size);
+                let mut sum = [0f32; 4];
+                let mut wsum = 0f32;
+                for sy in sy0..sy1 {
+                    let wy = y1.min((sy + 1) as f32) - y0.max(sy as f32);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    for sx in sx0..sx1 {
+                        let wx = x1.min((sx + 1) as f32) - x0.max(sx as f32);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        let p = premul[(sy * src_size + sx) as usize];
+                        for c in 0..4 {
+                            sum[c] += p[c] * w;
+                        }
+                        wsum += w;
+                    }
+                }
+                if wsum <= 0.0 || sum[3] <= 0.0 {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let inv_a = 1.0 / sum[3];
+                    out.push((sum[0] * inv_a).round().clamp(0.0, 255.0) as u8);
+                    out.push((sum[1] * inv_a).round().clamp(0.0, 255.0) as u8);
+                    out.push((sum[2] * inv_a).round().clamp(0.0, 255.0) as u8);
+                    out.push((sum[3] / wsum).round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+    } else {
+        let scale = src_size as f32 / dst_size as f32;
+        for dy in 0..dst_size {
+            let fy = ((dy as f32 + 0.5) * scale - 0.5).clamp(0.0, (src_size - 1) as f32);
+            let y0 = fy.floor() as u32;
+            let y1 = (y0 + 1).min(src_size - 1);
+            let ty = fy - y0 as f32;
+            for dx in 0..dst_size {
+                let fx = ((dx as f32 + 0.5) * scale - 0.5).clamp(0.0, (src_size - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let x1 = (x0 + 1).min(src_size - 1);
+                let tx = fx - x0 as f32;
+                let p00 = premul[(y0 * src_size + x0) as usize];
+                let p10 = premul[(y0 * src_size + x1) as usize];
+                let p01 = premul[(y1 * src_size + x0) as usize];
+                let p11 = premul[(y1 * src_size + x1) as usize];
+                let mut sum = [0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] + (p10[c] - p00[c]) * tx;
+                    let bottom = p01[c] + (p11[c] - p01[c]) * tx;
+                    sum[c] = top + (bottom - top) * ty;
+                }
+                if sum[3] <= 0.0 {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let inv_a = 1.0 / sum[3];
+                    out.push((sum[0] * inv_a).round().clamp(0.0, 255.0) as u8);
+                    out.push((sum[1] * inv_a).round().clamp(0.0, 255.0) as u8);
+                    out.push((sum[2] * inv_a).round().clamp(0.0, 255.0) as u8);
+                    out.push(sum[3].round().clamp(0.0, 255.0) as u8);
+                }
+            }
         }
     }
-    brand_icon()
+    out
+}
+
+fn app_icon() -> IconSource {
+    match load_app_icon() {
+        Some((src_size, rgba)) => IconSource::sized(move |size| {
+            let size = size.max(1);
+            let scaled = resample_icon(src_size, &rgba, size);
+            WindowIcon::from_rgba(size, size, scaled).unwrap_or_else(|| brand_icon_at(size))
+        }),
+        None => brand_icon(),
+    }
+}
+
+fn icon_element(logical_size: i32) -> Element {
+    let px = ((logical_size.max(1) as u32 * system_dpi() + 48) / 96).max(1);
+    let Some((src_size, rgba)) = load_app_icon() else {
+        return Element::image_bytes(APP_ICON_PNG).size(logical_size, logical_size);
+    };
+    let scaled = resample_icon(src_size, &rgba, px);
+    Element::image_rgba(px, px, &scaled).size(logical_size, logical_size)
 }
 
 fn installer_theme() -> Theme {
@@ -325,7 +457,7 @@ fn build_ui(i18n: I18n, ui: Ui, tx: Sender<InstEvent>, installed: bool) -> Eleme
                 .cross(Align::Center)
                 .padding_xy(14, 0)
                 .spacing(8)
-                .child(Element::image_bytes(APP_ICON_PNG).size(16, 16))
+                .child(icon_element(16))
                 .child(
                     Element::label(i18n.window_title())
                         .font_size(12.0)
@@ -348,11 +480,7 @@ fn build_ui(i18n: I18n, ui: Ui, tx: Sender<InstEvent>, installed: bool) -> Eleme
                     .corner(18.0)
                     .bg(Color::hex(0xE8E8ED))
                     .shadow(Shadow::new(0.0, 6.0, 20.0, Color::rgba(0, 120, 212, 76)))
-                    .child(
-                        Element::image_bytes(APP_ICON_PNG)
-                            .size(36, 36)
-                            .align(Align::Center),
-                    ),
+                    .child(icon_element(36).align(Align::Center)),
             )
             .child(
                 Element::label("Taix")
