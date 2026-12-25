@@ -1,6 +1,6 @@
 # 项目介绍
 
-首先感谢原作者的开源，原项目 Tai 是用于在 Windows 上统计**软件**使用时长和**网站**浏览时长。
+首先感谢原作者的开源，原项目 Tai 是用于在 Windows 上统计**软件**使用时长和**网站**浏览时长
 
 Taix 是 [Tai](https://github.com/Planshit/Tai) 的一次技术及架构的全面迁移：
 
@@ -18,13 +18,13 @@ Taix 是 [Tai](https://github.com/Planshit/Tai) 的一次技术及架构的全�
 | taix-server | 提供数据访问接口，接收浏览器插件和统计进程数据并写入 SQLite |
 | taix-monitor | 监控应用使用与焦点切换，通过本地命名管道/Unix 套接字与 server 通讯 |
 
-以上后台组件由 taix-shell 统一管理。使用默认服务端时，客户端启动会检查并按需拉起 taix-shell：Windows 需保证 `taix-shell.exe` 与客户端在同一目录，macOS 使用 `/Applications/TaixTools`；设置自定义 `TAIX_SERVER` 时不会拉起本地后台。
+以上后台组件由 taix-shell 统一管理。使用默认服务端时，客户端启动会检查并按需拉起 taix-shell：Windows 需保证 `taix-shell.exe` 与客户端在同一目录，macOS 使用 `/Applications/TaixTools`；设置自定义 `TAIX_SERVER` 时不会拉起本地后台
 
 ### 安装与卸载
 
 #### Windows
 
-- 推荐使用 Release 页面的 Setup 安装器，安装过程不再依赖 WebView2，会自动注册服务并启动
+- 推荐使用 Release 页面的 Setup 安装器，会自动注册服务并启动
 - 绿色版解压后以管理员身份运行 `install.ps1`；卸载运行 `uninstall.ps1`
 - 绿色版移动目录后，在新目录重新运行 `install.ps1` 即可刷新计划任务与安装位置记录，卸载不会误删其他安装记录
 
@@ -40,7 +40,7 @@ Taix 是 [Tai](https://github.com/Planshit/Tai) 的一次技术及架构的全�
 
 #### 客户端提示「无法连接到服务端」
 
-通常是本地后台未成功启动。使用默认服务端时，打开客户端会自动尝试拉起 taix-shell；若仍失败，请优先查看 server 日志，常见原因包括端口占用、程序文件缺失或数据库损坏。若设置了自定义 `TAIX_SERVER`，客户端不会拉起本地后台，请确认目标服务端可访问。
+通常是本地后台未成功启动。使用默认服务端时，打开客户端会自动尝试拉起 taix-shell；若仍失败，请优先查看 server 日志，常见原因包括端口占用、程序文件缺失或数据库损坏。若设置了自定义 `TAIX_SERVER`，客户端不会拉起本地后台，请确认目标服务端可访问
 
 - **端口占用**：server 默认占 `127.0.0.1:37091`、浏览器扩展 WebSocket 占 `8908`。若 37091 被占用，可设置环境变量 `TAIX_SERVER` 更换端口（如 `http://127.0.0.1:37100`，客户端与 server 均读取该变量）
 - **日志位置**：macOS 在 `~/Library/Logs/Taix/`，Windows 在程序目录的 `Logs\`；单文件按大小上限截断，可用 `TAIX_LOG_DIR` 覆盖
