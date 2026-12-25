@@ -4,8 +4,10 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
+using Taix.Client.Models;
 using Taix.Client.Platform.Abstractions.Primitives;
 using Taix.Client.Servicers.Instances;
+using Taix.Client.Servicers.Interfaces;
 using Taix.Client.Shared.Servicers.Interfaces;
 using Taix.Client.ViewModels;
 using Taix.Client.Views;
@@ -21,6 +23,7 @@ public class MainServicer : IMainServicer
     private readonly IThemeServicer _themeServicer;
     private readonly IWebData _webData;
     private readonly WindowStateTracker _windowStateTracker;
+    private readonly IBackendConnectionService _backendConnectionService;
 
     public MainServicer(
         IThemeServicer themeServicer,
@@ -29,7 +32,8 @@ public class MainServicer : IMainServicer
         IAppConfig config,
         IShutdownService shutdownService,
         ICategorys categorys,
-        IWebData webData)
+        IWebData webData,
+        IBackendConnectionService backendConnectionService)
     {
         _themeServicer = themeServicer;
         _contextMenuServicer = contextMenuServicer;
@@ -38,18 +42,15 @@ public class MainServicer : IMainServicer
         _shutdownService = shutdownService;
         _categorys = categorys;
         _webData = webData;
+        _backendConnectionService = backendConnectionService;
     }
 
     public async Task Start()
     {
         _shutdownService.AddHandler(OnShuttingDown);
+        _backendConnectionService.StatusChanged += OnBackendStatusChanged;
 
-        // 缓存命中时两者都是同步返回，直接顺序触发，省掉 WhenAll 的状态机开销
-        var configLoad = _config.LoadAsync();
-        if (!configLoad.IsCompleted)
-        {
-            await configLoad;
-        }
+        _config.LoadCached();
 
         var language = (CultureCode)_config.GetConfig().General.Language;
         SystemLanguage.InitializeLanguage(language);
@@ -70,6 +71,21 @@ public class MainServicer : IMainServicer
 
     private async Task PreloadCategoriesAsync()
     {
+        ConnectionStatus status;
+        try
+        {
+            status = await _backendConnectionService.WaitForInitialCheckAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (status != ConnectionStatus.Connected) return;
+        await PreloadCategoriesCoreAsync();
+    }
+
+    private async Task PreloadCategoriesCoreAsync()
+    {
         try
         {
             await Task.WhenAll(
@@ -80,6 +96,14 @@ public class MainServicer : IMainServicer
         catch (Exception ex)
         {
             Logging.Logger.Error($"预加载分类缓存失败: {ex.Message}", ex);
+        }
+    }
+
+    private void OnBackendStatusChanged(object? sender, BackendConnectionChangedEventArgs e)
+    {
+        if (e.Current == ConnectionStatus.Connected && e.Previous == ConnectionStatus.Disconnected)
+        {
+            _ = PreloadCategoriesCoreAsync();
         }
     }
 

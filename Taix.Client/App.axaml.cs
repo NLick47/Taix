@@ -277,9 +277,11 @@ public class App : Application
         StartWakePipeServer();
 #endif
 
+        var backendConnection = ServiceLocator.GetService<IBackendConnectionService>();
+        backendConnection.Start();
+
         var main = ServiceLocator.GetService<IMainServicer>();
         await main.Start();
-        ServiceLocator.GetService<IBackendConnectionService>().Start();
     }
 
 

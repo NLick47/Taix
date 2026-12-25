@@ -10,13 +10,13 @@ use crate::shutdown::Shutdown;
 
 pub fn run(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     tracing::info!(target: "taix_shell::lifecycle", "acquiring single-instance lock name={}", SHELL_MUTEX_NAME);
-    let _single_instance = try_acquire_single_instance(SHELL_MUTEX_NAME).ok_or_else(|| {
-        tracing::error!(
+    let Some(_single_instance) = try_acquire_single_instance(SHELL_MUTEX_NAME) else {
+        tracing::info!(
             target: "taix_shell::lifecycle",
-            "single-instance lock is held by another process; refusing to start"
+            "single-instance lock is held by another process; exiting"
         );
-        anyhow::anyhow!("another instance of taix-shell is already running")
-    })?;
+        return Ok(());
+    };
     tracing::info!(target: "taix_shell::lifecycle", "single-instance lock acquired");
 
     crate::client::warm_client_exe_path();

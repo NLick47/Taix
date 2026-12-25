@@ -17,8 +17,10 @@ namespace Taix.Client.Servicers.Instances;
 public class ApiAppConfig : IAppConfig
 {
     private readonly HttpClient _httpClient;
+    private readonly object _refreshGate = new();
     private ConfigModel? _config;
     private ConfigModel? _oldConfig;
+    private Task<bool>? _refreshTask;
 
     /// <summary>
     /// 已知的服务器配置快照。用于防止后台刷新覆盖用户未保存的本地修改。
@@ -50,21 +52,17 @@ public class ApiAppConfig : IAppConfig
 
     public event EventHandler<ConfigChangedEventArgs>? ConfigChanged;
 
-    public Task LoadAsync()
+    public void LoadCached()
     {
-        // 1. 先尝试从本地缓存加载（同步，瞬间完成）
         var cachedConfig = LoadFromCache();
 
         if (cachedConfig != null)
         {
-            // 有缓存时直接应用，后台刷新远程配置
             ApplyConfig(cachedConfig);
             _serverSnapshot = CloneConfig(cachedConfig);
-            _ = RefreshFromServerAsync();
-            return Task.CompletedTask;
+            return;
         }
 
-        // 无缓存时应用默认配置，后台加载远程配置
         var fallback = new ConfigModel
         {
             General = new GeneralModel(),
@@ -72,25 +70,50 @@ public class ApiAppConfig : IAppConfig
             Shortcut = new ShortcutModel()
         };
         ApplyConfig(fallback);
-        _ = LoadFromRemoteAndApplyAsync();
-        return Task.CompletedTask;
+        _serverSnapshot = null;
     }
 
-    private async Task LoadFromRemoteAndApplyAsync()
+    public Task<bool> RefreshFromServerAsync()
+    {
+        lock (_refreshGate)
+        {
+            if (_refreshTask == null || _refreshTask.IsCompleted)
+            {
+                _refreshTask = RefreshFromServerCoreAsync();
+            }
+            return _refreshTask;
+        }
+    }
+
+    private async Task<bool> RefreshFromServerCoreAsync()
     {
         try
         {
-            var remoteConfig = await LoadFromServerAsync();
-            if (remoteConfig != null)
+            var serverConfig = await LoadFromServerAsync();
+            if (serverConfig == null) return false;
+
+            if (_serverSnapshot != null && AreConfigsEqual(_serverSnapshot, serverConfig))
             {
-                ApplyConfig(remoteConfig);
-                SaveToCache(remoteConfig);
-                _serverSnapshot = CloneConfig(remoteConfig);
+                return true;
             }
+
+            if (_config != null && _serverSnapshot != null && !AreConfigsEqual(_config, _serverSnapshot))
+            {
+                _serverSnapshot = CloneConfig(serverConfig);
+                SaveToCache(serverConfig);
+                Logger.Info("检测到服务器配置变更，但本地有未保存的修改，已更新缓存文件，将在下次启动时生效");
+                return true;
+            }
+
+            ApplyConfig(serverConfig);
+            _serverSnapshot = CloneConfig(serverConfig);
+            SaveToCache(serverConfig);
+            return true;
         }
         catch (Exception ex)
         {
-            Logger.Warn($"后台加载远程配置失败，将使用默认配置: {ex.Message}");
+            Logger.Warn($"从服务器刷新配置失败，将使用缓存配置: {ex.Message}");
+            return false;
         }
     }
 
@@ -116,37 +139,9 @@ public class ApiAppConfig : IAppConfig
         }
         catch (Exception ex)
         {
-            Logger.Error($"加载应用配置失败: {ex.Message}", ex);
+            Logger.Warn($"加载应用配置失败: {ex.Message}");
         }
         return null;
-    }
-
-    private async Task RefreshFromServerAsync()
-    {
-        try
-        {
-            var serverConfig = await LoadFromServerAsync();
-            if (serverConfig == null) return;
-
-            if (_serverSnapshot != null && AreConfigsEqual(_serverSnapshot, serverConfig))
-                return;
-
-            if (_config != null && _serverSnapshot != null && !AreConfigsEqual(_config, _serverSnapshot))
-            {
-                _serverSnapshot = CloneConfig(serverConfig);
-                SaveToCache(serverConfig);
-                Logger.Info("检测到服务器配置变更，但本地有未保存的修改，已更新缓存文件，将在下次启动时生效");
-                return;
-            }
-
-            ApplyConfig(serverConfig);
-            _serverSnapshot = CloneConfig(serverConfig);
-            SaveToCache(serverConfig);
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"从服务器刷新配置失败，将使用缓存配置: {ex.Message}");
-        }
     }
 
     private static ConfigModel? LoadFromCache()

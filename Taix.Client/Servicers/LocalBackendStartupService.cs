@@ -11,6 +11,7 @@ public sealed class LocalBackendStartupService : ILocalBackendStartupService
 {
     private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(150);
+    private static readonly TimeSpan PreLaunchGracePeriod = TimeSpan.FromMilliseconds(200);
 
     private readonly IBackendHealthProbe _healthProbe;
     private readonly ILocalBackendLauncher _launcher;
@@ -42,23 +43,57 @@ public sealed class LocalBackendStartupService : ILocalBackendStartupService
         deadlineCts.CancelAfter(StartupTimeout);
         var token = deadlineCts.Token;
 
-        if (!_healthProbe.IsLocalServerListening())
-        {
-            Logger.Info("[LocalBackend] 本地服务端口未监听，开始拉起 taix-shell");
-            if (!_launcher.TryLaunch())
-            {
-                return false;
-            }
-        }
-        else if (await _healthProbe.CheckAsync(token).ConfigureAwait(false))
+        if (await _healthProbe.CheckAsync(token).ConfigureAwait(false))
         {
             Logger.Info($"[LocalBackend] 本地后台服务已在运行（{startedAt.ElapsedMilliseconds} ms）");
             return true;
         }
+
+        if (!_healthProbe.IsLocalServerListening())
+        {
+            if (_launcher.IsRunning())
+            {
+                Logger.Info("[LocalBackend] 检测到 taix-shell 已在运行，等待本地后台就绪");
+            }
+            else
+            {
+                try
+                {
+                    await Task.Delay(PreLaunchGracePeriod, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+
+                if (token.IsCancellationRequested) return false;
+
+                if (await _healthProbe.CheckAsync(token).ConfigureAwait(false))
+                {
+                    Logger.Info($"[LocalBackend] 本地后台服务已就绪（{startedAt.ElapsedMilliseconds} ms）");
+                    return true;
+                }
+
+                if (_launcher.IsRunning())
+                {
+                    Logger.Info("[LocalBackend] 检测到 taix-shell 已在运行，跳过重复拉起");
+                }
+                else
+                {
+                    Logger.Info("[LocalBackend] 本地服务端口未监听，开始拉起 taix-shell");
+                    if (!_launcher.TryLaunch())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         else
         {
             Logger.Info("[LocalBackend] 本地服务端口已监听但健康检查未通过，确保 taix-shell 已启动");
-            _launcher.TryLaunch();
+            if (!_launcher.IsRunning() && !_launcher.TryLaunch())
+            {
+                return false;
+            }
         }
 
         while (!token.IsCancellationRequested && startedAt.Elapsed < StartupTimeout)

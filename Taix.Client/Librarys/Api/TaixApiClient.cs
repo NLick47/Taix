@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web;
+using Taix.Client.Servicers.Interfaces;
 using Taix.Client.Shared.Librarys;
 using Taix.Client.Shared.Models;
 using Taix.Client.Shared.Models.Category;
@@ -18,20 +19,23 @@ namespace Taix.Client.Librarys.Api;
 public class TaixApiClient : ITaixApiClient
 {
     private readonly HttpClient _httpClient;
+    private readonly IBackendConnectionService _backendConnection;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         TypeInfoResolver = TaixApiJsonContext.Default
     };
 
-    public TaixApiClient(HttpClient httpClient)
+    public TaixApiClient(HttpClient httpClient, IBackendConnectionService backendConnection)
     {
         _httpClient = httpClient;
+        _backendConnection = backendConnection;
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026")]
     [UnconditionalSuppressMessage("AOT", "IL3050")]
     private async Task<TResponse> GetAsync<TResponse>(string url, CancellationToken cancellationToken = default)
     {
+        await _backendConnection.WaitForInitialCheckAsync(cancellationToken).ConfigureAwait(false);
         using var response = await _httpClient.GetAsync(url, cancellationToken);
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -45,6 +49,7 @@ public class TaixApiClient : ITaixApiClient
     [UnconditionalSuppressMessage("AOT", "IL3050")]
     private async Task PostAsync<TRequest>(string url, TRequest request)
     {
+        await _backendConnection.WaitForInitialCheckAsync().ConfigureAwait(false);
         var json = JsonSerializer.Serialize(request, JsonOptions);
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await _httpClient.PostAsync(url, content);
@@ -59,6 +64,7 @@ public class TaixApiClient : ITaixApiClient
     [UnconditionalSuppressMessage("AOT", "IL3050")]
     private async Task<TResponse> PostAsync<TResponse, TRequest>(string url, TRequest request)
     {
+        await _backendConnection.WaitForInitialCheckAsync().ConfigureAwait(false);
         var json = JsonSerializer.Serialize(request, JsonOptions);
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await _httpClient.PostAsync(url, content);
@@ -74,6 +80,7 @@ public class TaixApiClient : ITaixApiClient
     [UnconditionalSuppressMessage("AOT", "IL3050")]
     private async Task<TResponse> PostEmptyAsync<TResponse>(string url)
     {
+        await _backendConnection.WaitForInitialCheckAsync().ConfigureAwait(false);
         using var response = await _httpClient.PostAsync(url, null);
         response.EnsureSuccessStatusCode();
         var responseJson = await response.Content.ReadAsStringAsync();
@@ -87,6 +94,7 @@ public class TaixApiClient : ITaixApiClient
     [UnconditionalSuppressMessage("AOT", "IL3050")]
     private async Task PutAsync<TRequest>(string url, TRequest request)
     {
+        await _backendConnection.WaitForInitialCheckAsync().ConfigureAwait(false);
         var json = JsonSerializer.Serialize(request, JsonOptions);
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await _httpClient.PutAsync(url, content);
@@ -101,6 +109,7 @@ public class TaixApiClient : ITaixApiClient
     [UnconditionalSuppressMessage("AOT", "IL3050")]
     private async Task<TResponse> PutAsync<TResponse, TRequest>(string url, TRequest request)
     {
+        await _backendConnection.WaitForInitialCheckAsync().ConfigureAwait(false);
         var json = JsonSerializer.Serialize(request, JsonOptions);
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await _httpClient.PutAsync(url, content);
@@ -116,6 +125,7 @@ public class TaixApiClient : ITaixApiClient
     [UnconditionalSuppressMessage("AOT", "IL3050")]
     private async Task DeleteAsync(string url)
     {
+        await _backendConnection.WaitForInitialCheckAsync().ConfigureAwait(false);
         using var response = await _httpClient.DeleteAsync(url);
         response.EnsureSuccessStatusCode();
         var responseJson = await response.Content.ReadAsStringAsync();

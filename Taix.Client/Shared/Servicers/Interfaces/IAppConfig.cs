@@ -7,7 +7,9 @@ namespace Taix.Client.Shared.Servicers.Interfaces;
 
 public interface IAppConfig
 {
-    Task LoadAsync();
+    void LoadCached();
+
+    Task<bool> RefreshFromServerAsync();
 
     ConfigModel GetConfig();
 

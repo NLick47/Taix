@@ -27,6 +27,7 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
     private readonly string[] _pages = [nameof(IndexPage), nameof(ChartPage), nameof(DataPage), nameof(CategoryPage)];
     private readonly CompositeDisposable _disposables = new();
     private bool _isNavigatingBack;
+    private bool _disconnectedNotified;
 
     private ISearchService? _searchService;
     private SearchPaletteViewModel? _searchVm;
@@ -48,6 +49,7 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
         ServiceProvider = serviceProvider;
 
         _backendConnectionService.StatusChanged += OnBackendStatusChanged;
+        ConnectionStatus = _backendConnectionService.Status;
 
         OnSelectedCommand = AsyncRelayCommand.Create<object>(OnSelectedCommandHandle);
         GotoPageCommand = AsyncRelayCommand.Create<object>(OnGotoPageCommand);
@@ -78,22 +80,71 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
 
             if (e.Current == ConnectionStatus.Disconnected)
             {
-                Error(ResourceStrings.ServerDisconnected);
+                NotifyDisconnected();
             }
             else if (e.Current == ConnectionStatus.Connected)
             {
-                try
+                _disconnectedNotified = false;
+                if (e.Previous == ConnectionStatus.Disconnected)
                 {
-                    _ = _appConfig.LoadAsync();
+                    _ = RefreshConnectedStateAsync(true);
                 }
-                catch (Exception ex)
-                {
-                    Logger.Error($"重连后同步配置失败: {ex.Message}", ex);
-                }
-
-                RefreshCurrentPage();
             }
         });
+    }
+
+    private void NotifyDisconnected()
+    {
+        if (_disconnectedNotified) return;
+        _disconnectedNotified = true;
+        Error(ResourceStrings.ServerDisconnected);
+    }
+
+    private async Task HandleInitialConnectionAsync()
+    {
+        ConnectionStatus status;
+        try
+        {
+            status = await _backendConnectionService.WaitForInitialCheckAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            if (status == ConnectionStatus.Connected)
+            {
+                if (ConnectionStatus == ConnectionStatus.Disconnected) return;
+                ConnectionStatus = ConnectionStatus.Connected;
+                _disconnectedNotified = false;
+                _ = RefreshConnectedStateAsync(false);
+            }
+            else if (status == ConnectionStatus.Disconnected)
+            {
+                if (ConnectionStatus == ConnectionStatus.Connected) return;
+                ConnectionStatus = ConnectionStatus.Disconnected;
+                NotifyDisconnected();
+            }
+        });
+    }
+
+    private async Task RefreshConnectedStateAsync(bool refreshCurrentPage)
+    {
+        try
+        {
+            await _appConfig.RefreshFromServerAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"同步配置失败: {ex.Message}", ex);
+        }
+
+        if (refreshCurrentPage)
+        {
+            RefreshCurrentPage();
+        }
     }
 
     public ICommand OnSelectedCommand { get; }
@@ -246,6 +297,7 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
 
         if (_isStartupInitCompleted) return;
         _isStartupInitCompleted = true;
+        _ = HandleInitialConnectionAsync();
 
         var config = _appConfig.GetConfig();
         if (config.General.IsAutoUpdate)

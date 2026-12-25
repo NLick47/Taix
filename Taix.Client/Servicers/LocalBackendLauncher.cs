@@ -10,6 +10,54 @@ namespace Taix.Client.Servicers;
 
 public sealed class LocalBackendLauncher : ILocalBackendLauncher
 {
+    public bool IsRunning()
+    {
+        Process[] processes;
+        try
+        {
+            processes = Process.GetProcessesByName("taix-shell");
+        }
+        catch
+        {
+            return false;
+        }
+
+        var found = false;
+        foreach (var process in processes)
+        {
+            using (process)
+            {
+                try
+                {
+                    if (process.HasExited) continue;
+                    if (OperatingSystem.IsMacOS())
+                    {
+                        string? path = null;
+                        try
+                        {
+                            path = process.MainModule?.FileName;
+                        }
+                        catch
+                        {
+                        }
+                        var expected = Path.Combine(PlatformPaths.MacToolsDirectory, "taix-shell");
+                        if (!string.IsNullOrEmpty(path) && !string.Equals(path, expected, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                    }
+                    found = true;
+                }
+                catch
+                {
+                    found = true;
+                }
+            }
+            if (found) break;
+        }
+        return found;
+    }
+
     public bool TryLaunch()
     {
         if (!string.Equals(ServerEndpoints.ServerUrl, ServerEndpoints.DefaultServerUrl, StringComparison.Ordinal))
@@ -89,7 +137,7 @@ public sealed class LocalBackendLauncher : ILocalBackendLauncher
                 return false;
             }
 
-            Logger.Info($"[LocalBackend] 已拉起本地后台：{spec.FileName}");
+            Logger.Info($"[LocalBackend] 已拉起本地后台：{spec.FileName} (pid={process.Id})");
             return true;
         }
         catch (Exception ex)
