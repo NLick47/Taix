@@ -125,16 +125,19 @@ async fn run(exe_dir: &Path) -> anyhow::Result<()> {
         &exe_dir,
     );
 
-    if let Err(e) = WebDataService::warmup_url_match_cache(&pool).await {
-        tracing::warn!("Failed to warmup URL match cache: {}", e);
-    }
-
     let addr: SocketAddr = parse_server_addr()?;
 
-    tracing::info!("Server listening on http://{}", addr);
-
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("Server listening on http://{}", addr);
     let http_server = axum::serve(listener, app);
+
+    let warmup_pool = pool.clone();
+    tokio::spawn(async move {
+        match WebDataService::warmup_url_match_cache(&warmup_pool).await {
+            Ok(count) => tracing::info!("URL match cache warmed up: {} rule(s)", count),
+            Err(e) => tracing::warn!("Failed to warmup URL match cache: {}", e),
+        }
+    });
 
     tokio::spawn(websocket_manager::run(web_enabled_rx, sentry_state.clone()));
 

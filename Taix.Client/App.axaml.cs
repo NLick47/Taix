@@ -244,6 +244,7 @@ public class App : Application
             desktop.Exit += (e, r) =>
             {
                 _wakePipeCts.Cancel();
+                ServiceLocator.GetService<IBackendConnectionService>().Dispose();
                 Logger.Flush();
                 _fileLogger?.Dispose();
                 if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -276,11 +277,9 @@ public class App : Application
         StartWakePipeServer();
 #endif
 
-        // 开机自启关闭或计划任务/LaunchAgent 被禁用时按需拉起本地后台
-        await ServiceLocator.GetService<ILocalBackendLauncher>().EnsureStartedAsync();
-
         var main = ServiceLocator.GetService<IMainServicer>();
         await main.Start();
+        ServiceLocator.GetService<IBackendConnectionService>().Start();
     }
 
 

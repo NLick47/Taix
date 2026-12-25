@@ -45,9 +45,6 @@ public interface ITaixApiClient
     Task<List<ColumnDataModel>> GetAppYearDataAsync(int appId, DateTime date, CancellationToken cancellationToken = default);
     Task<ExportDataResult> GetExportDataAsync(DateTime start, DateTime end);
 
-    // HealthCheck
-    Task<bool> HealthCheckAsync();
-
     // WebData
     Task AddUrlBrowseTimeAsync(string url, string? title, int duration, DateTime? dateTime = null);
     Task<List<WebSiteModel>> GetWebSitesAsync(int? categoryId = null, CancellationToken cancellationToken = default);

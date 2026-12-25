@@ -125,19 +125,6 @@ public class TaixApiClient : ITaixApiClient
     }
 
 
-    public async Task<bool> HealthCheckAsync()
-    {
-        try
-        {
-            using var response = await _httpClient.GetAsync("api/health");
-            return response.IsSuccessStatusCode;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     // AppData
     public Task<List<AppModel>> GetAllAppsAsync() => GetAsync<List<AppModel>>("api/appdata");
     public Task<AppModel?> GetAppAsync(int id) => GetAsync<AppModel?>($"api/appdata/{id}");

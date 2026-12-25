@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using Avalonia.Threading;
@@ -13,7 +12,6 @@ using Taix.Client.Models;
 using Taix.Client.Servicers.Interfaces;
 using Taix.Client.Servicers.Updater;
 using Taix.Client.Shared.Servicers.Interfaces;
-using Taix.Client.Librarys.Api;
 using Taix.Client.Views;
 using Taix.Client.Logging;
 
@@ -23,12 +21,11 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
 {
     private readonly IAppConfig _appConfig;
     private readonly IServiceProvider _serviceProvider;
-    private readonly ITaixApiClient _apiClient;
+    private readonly IBackendHealthProbe _backendHealthProbe;
+    private readonly IBackendConnectionService _backendConnectionService;
     private readonly IProcessService _processService;
     private readonly string[] _pages = [nameof(IndexPage), nameof(ChartPage), nameof(DataPage), nameof(CategoryPage)];
     private readonly CompositeDisposable _disposables = new();
-    private readonly CancellationTokenSource _connectionCts = new();
-    private bool _isConnectionMonitoringStarted;
     private bool _isNavigatingBack;
 
     private ISearchService? _searchService;
@@ -38,15 +35,19 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
     public MainViewModel(
         IServiceProvider serviceProvider,
         IAppConfig appConfig,
-        ITaixApiClient apiClient,
+        IBackendConnectionService backendConnectionService,
+        IBackendHealthProbe backendHealthProbe,
         IProcessService processService
     )
     {
         _serviceProvider = serviceProvider;
         _appConfig = appConfig;
-        _apiClient = apiClient;
+        _backendConnectionService = backendConnectionService;
+        _backendHealthProbe = backendHealthProbe;
         _processService = processService;
         ServiceProvider = serviceProvider;
+
+        _backendConnectionService.StatusChanged += OnBackendStatusChanged;
 
         OnSelectedCommand = AsyncRelayCommand.Create<object>(OnSelectedCommandHandle);
         GotoPageCommand = AsyncRelayCommand.Create<object>(OnGotoPageCommand);
@@ -66,70 +67,33 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
         InitNavigation();
     }
 
-    private void StartConnectionMonitoring()
+    private void OnBackendStatusChanged(object? sender, BackendConnectionChangedEventArgs e)
     {
-        if (_isConnectionMonitoringStarted)
-            return;
-        _isConnectionMonitoringStarted = true;
-
-        _ = Task.Run(async () =>
+        _ = Dispatcher.UIThread.InvokeAsync(() =>
         {
-            while (!_connectionCts.IsCancellationRequested)
+            if (ConnectionStatus != e.Current)
             {
-                await CheckConnectionAsync();
+                ConnectionStatus = e.Current;
+            }
+
+            if (e.Current == ConnectionStatus.Disconnected)
+            {
+                Error(ResourceStrings.ServerDisconnected);
+            }
+            else if (e.Current == ConnectionStatus.Connected)
+            {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(5), _connectionCts.Token);
+                    _ = _appConfig.LoadAsync();
                 }
-                catch (TaskCanceledException)
+                catch (Exception ex)
                 {
-                    break;
+                    Logger.Error($"重连后同步配置失败: {ex.Message}", ex);
                 }
+
+                RefreshCurrentPage();
             }
         });
-    }
-
-    private async Task CheckConnectionAsync()
-    {
-        try
-        {
-            var isConnected = await _apiClient.HealthCheckAsync();
-            var newStatus = isConnected ? ConnectionStatus.Connected : ConnectionStatus.Disconnected;
-
-            await Dispatcher.UIThread.InvokeAsync(() =>
-            {
-                if (ConnectionStatus != newStatus)
-                {
-                    ConnectionStatus = newStatus;
-                    if (!isConnected)
-                    {
-                        Error(ResourceStrings.ServerDisconnected);
-                    }
-                    else
-                    {
-                        try
-                        {
-                            _ = _appConfig.LoadAsync();
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Error($"重连后同步配置失败: {ex.Message}", ex);
-                        }
-                    }
-                }
-            });
-        }
-        catch
-        {
-            await Dispatcher.UIThread.InvokeAsync(() =>
-            {
-                if (ConnectionStatus != ConnectionStatus.Disconnected)
-                {
-                    ConnectionStatus = ConnectionStatus.Disconnected;
-                    Error(ResourceStrings.ServerDisconnected);
-                }
-            });
-        }
     }
 
     public ICommand OnSelectedCommand { get; }
@@ -143,7 +107,7 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
     private async Task OnOpenPluginUiAsync()
     {
         // 先探活：taix-shell 没起来时与其开一个打不开的标签页，不如直接告诉用户
-        if (!await _apiClient.HealthCheckAsync())
+        if (!await _backendHealthProbe.CheckAsync())
         {
             Error(ResourceStrings.ServerDisconnected);
             return;
@@ -297,7 +261,6 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
             }
         }
 
-        StartConnectionMonitoring();
     }
 
     private void LoadDefaultPageInternal()
@@ -319,6 +282,8 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
 
     public void Dispose()
     {
+        _backendConnectionService.StatusChanged -= OnBackendStatusChanged;
+
         if (_searchService != null)
         {
             _searchService.SearchToggleRequested -= OnSearchToggle;
@@ -327,8 +292,6 @@ public class MainViewModel : MainWindowModel, IToastService, INavigationService,
         _searchVm?.Dispose();
         _searchVm = null;
 
-        _connectionCts.Cancel();
-        _connectionCts.Dispose();
         _disposables.Dispose();
     }
 
