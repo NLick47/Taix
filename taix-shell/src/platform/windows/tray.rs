@@ -1,20 +1,22 @@
 use std::time::Duration;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetShellWindow, GetWindowLongPtrW, IsWindow, KillTimer, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT,
     GWLP_USERDATA, HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING,
-    MSG, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
+    MSG, MSGFLT_ALLOW, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY,
+    WM_LBUTTONDOWN, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
 
 use crate::config::TrayConfig;
@@ -25,6 +27,7 @@ use crate::shutdown::Shutdown;
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 1;
 const ID_TRAYICON: u32 = 1;
+const TRAY_RETRY_TIMER_ID: usize = 0x5458;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayAction {
@@ -80,6 +83,8 @@ struct TrayUserData {
     icon: HICON,
     shutdown: Shutdown,
     texts: &'static MenuTexts,
+    registered: std::cell::Cell<bool>,
+    retry_attempt: std::cell::Cell<u32>,
 }
 
 impl TrayUserData {
@@ -187,6 +192,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 target: "taix_shell::tray",
                 "WM_DESTROY received; removing tray icon and releasing TrayUserData"
             );
+            let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
             // 先断开 GWLP_USERDATA 再释放：DestroyWindow 之后系统还会补送一个
             // WM_NCDESTROY，窗口过程那时会再读一次 USERDATA。若不清零，
             // TrayUserData::from_userdata 就会基于已释放的内存造出一个引用
@@ -195,11 +201,13 @@ unsafe extern "system" fn tray_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !userdata.is_null() {
                 // 移除托盘图标
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = ID_TRAYICON;
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                if (*userdata).registered.get() {
+                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = ID_TRAYICON;
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
                 // 销毁图标
                 let _ = DestroyIcon((*userdata).icon);
                 drop(Box::from_raw(userdata));
@@ -213,6 +221,13 @@ unsafe extern "system" fn tray_wnd_proc(
     let Some(data) = TrayUserData::from_userdata(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
+
+    if msg == WM_TIMER && wparam.0 == TRAY_RETRY_TIMER_ID {
+        let attempt = data.retry_attempt.get().saturating_add(1);
+        data.retry_attempt.set(attempt);
+        register_or_schedule(hwnd, data, attempt);
+        return LRESULT(0);
+    }
 
     // 托盘图标回调：左键直接唤起客户端，右键弹菜单
     if msg == WM_TRAYICON {
@@ -241,12 +256,15 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     // explorer 重启后重新注册图标
-    if msg == taskbar_restart_msg() {
+    let restart_msg = taskbar_restart_msg();
+    if restart_msg != 0 && msg == restart_msg {
         tracing::warn!(
             target: "taix_shell::tray",
             "TaskbarCreated received (explorer restarted); re-registering tray icon"
         );
-        register_tray_icon(hwnd, ID_TRAYICON, data.icon, &data.shutdown);
+        data.registered.set(false);
+        data.retry_attempt.set(0);
+        register_or_schedule(hwnd, data, 1);
         return LRESULT(0);
     }
 
@@ -293,11 +311,23 @@ pub fn run_tray(
         return Ok(());
     }
 
+    let shell_window = unsafe { GetShellWindow() };
+    let shell_window_valid = unsafe { IsWindow(Some(shell_window)).as_bool() };
+    tracing::info!(
+        target: "taix_shell::tray",
+        "tray environment shell_window={:?} valid={} pid={}",
+        shell_window,
+        shell_window_valid,
+        std::process::id()
+    );
+
     let userdata = Box::new(TrayUserData {
         cmd_tx,
         icon,
         shutdown: shutdown.clone(),
         texts: menu_texts(config.language),
+        registered: std::cell::Cell::new(false),
+        retry_attempt: std::cell::Cell::new(0),
     });
     let userdata_ptr = Box::into_raw(userdata);
 
@@ -313,8 +343,32 @@ pub fn run_tray(
     };
     tracing::info!(target: "taix_shell::tray", "hidden tray window created hwnd={:?}", hwnd);
 
-    register_tray_icon(hwnd, ID_TRAYICON, icon, &shutdown);
-    tracing::info!(target: "taix_shell::tray", "tray icon is visible; awaiting user interaction");
+    let restart_msg = taskbar_restart_msg();
+    if restart_msg != 0 {
+        if let Err(e) =
+            unsafe { ChangeWindowMessageFilterEx(hwnd, restart_msg, MSGFLT_ALLOW, None) }
+        {
+            tracing::warn!(
+                target: "taix_shell::tray",
+                "ChangeWindowMessageFilterEx(TaskbarCreated) failed: {:?}",
+                e
+            );
+        }
+    }
+
+    let registered = unsafe {
+        let data = &*userdata_ptr;
+        register_or_schedule(hwnd, data, 1);
+        data.registered.get()
+    };
+    if registered {
+        tracing::info!(target: "taix_shell::tray", "tray icon is visible; awaiting user interaction");
+    } else {
+        tracing::warn!(
+            target: "taix_shell::tray",
+            "tray icon not registered yet; message loop will keep retrying"
+        );
+    }
 
     let hwnd_value = hwnd.0 as isize;
     if let Err(e) = std::thread::Builder::new()
@@ -418,52 +472,56 @@ fn create_hidden_window(lp_param: *mut std::ffi::c_void) -> anyhow::Result<HWND>
     }
 }
 
-/// 注册托盘图标失败后最多重试几次。
-const MAX_REGISTER_ATTEMPTS: u32 = 10;
-
-/// 注册托盘图标，失败时指数退避重试（应对计划任务启动时托盘区域未就绪）
-fn register_tray_icon(hwnd: HWND, id: u32, icon: HICON, shutdown: &Shutdown) {
-    let tooltip = wide("Taix");
-
-    for attempt in 1..=MAX_REGISTER_ATTEMPTS {
-        let ok = unsafe {
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = id;
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAYICON;
-            nid.hIcon = icon;
-            let tip_len = tooltip.len().min(nid.szTip.len());
-            nid.szTip[..tip_len].copy_from_slice(&tooltip[..tip_len]);
-            Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
-        };
-
-        if ok {
+unsafe fn register_or_schedule(hwnd: HWND, data: &TrayUserData, attempt: u32) {
+    if try_register_tray_icon(hwnd, ID_TRAYICON, data.icon) {
+        data.registered.set(true);
+        data.retry_attempt.set(0);
+        let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+        if attempt > 1 {
             tracing::info!(
                 target: "taix_shell::tray",
-                "NIM_ADD ok hwnd={:?} id={} attempt={}/{}",
-                hwnd, id, attempt, MAX_REGISTER_ATTEMPTS
+                "NIM_ADD ok after retry attempt={}",
+                attempt
             );
-            return;
         }
-
-        if attempt == MAX_REGISTER_ATTEMPTS {
-            break;
-        }
-
-        let delay = if attempt <= 5 {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(2)
-        };
-        tracing::warn!(target: "taix_shell::tray", "NIM_ADD failed (attempt {}/{}), retrying in {}ms", attempt, MAX_REGISTER_ATTEMPTS, delay.as_millis());
-
-        if !shutdown.wait_for(delay) {
-            tracing::info!(target: "taix_shell::tray", "NIM_ADD retry aborted: shutdown requested");
-            return;
-        }
+        return;
     }
 
-    tracing::error!(target: "taix_shell::tray", "NIM_ADD failed after {} attempts", MAX_REGISTER_ATTEMPTS);
+    data.registered.set(false);
+    if attempt <= 10 || attempt % 10 == 0 {
+        tracing::warn!(
+            target: "taix_shell::tray",
+            "NIM_ADD failed attempt={} win32_error={} shell_window_valid={}; will retry",
+            attempt,
+            GetLastError().0,
+            IsWindow(Some(GetShellWindow())).as_bool()
+        );
+    }
+    let delay_ms = if attempt < 5 {
+        1000
+    } else if attempt < 10 {
+        2000
+    } else {
+        5000
+    };
+    SetTimer(Some(hwnd), TRAY_RETRY_TIMER_ID, delay_ms, None);
+}
+
+unsafe fn try_register_tray_icon(hwnd: HWND, id: u32, icon: HICON) -> bool {
+    let tooltip = wide("Taix");
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = id;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = icon;
+    let mut tip_buf = [0u16; 128];
+    let tip_len = tooltip.len().min(tip_buf.len());
+    tip_buf[..tip_len].copy_from_slice(&tooltip[..tip_len]);
+    nid.szTip = tip_buf;
+    if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+        return true;
+    }
+    Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
 }
