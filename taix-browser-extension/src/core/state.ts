@@ -1,5 +1,6 @@
 import { BrowserAPI } from '../browser/interface';
 import { SavedState, BrowseData, ActivePage } from '../types';
+import { CONFIG } from './config';
 
 export class State {
   private browser: BrowserAPI;
@@ -21,8 +22,12 @@ export class State {
     try {
       const data = await this.browser.storage.get(['activePage', 'isSleep', 'reconnectFail', 'notifyFailList']);
       if (data.activePage) {
-        // startTime 跨 SW 生命周期没意义，拉回 now 避免冻结/休眠后灌入巨值
-        this.activePage = { ...data.activePage, startTime: Date.now() };
+        const now = Date.now();
+        const savedStart = data.activePage.startTime;
+        const elapsed = typeof savedStart === 'number' ? now - savedStart : -1;
+        const startTime =
+          elapsed >= 0 && elapsed <= CONFIG.MAX_SAVE_STEP_SECS * 1000 ? savedStart : now;
+        this.activePage = { ...data.activePage, startTime };
       }
       if (typeof data.isSleep === 'boolean') this.isSleep = data.isSleep;
       if (typeof data.reconnectFail === 'number') this.reconnectFail = data.reconnectFail;

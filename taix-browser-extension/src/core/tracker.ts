@@ -41,6 +41,9 @@ export class Tracker {
   private lastSavedTime: number = 0;
   private started: boolean = false;
   private initialized: boolean = false;
+  private periodicSaveTimer: ReturnType<typeof setInterval> | null = null;
+  private readyPromise: Promise<void> | null = null;
+  private isSavingPeriodic: boolean = false;
 
   constructor(browser: BrowserAPI) {
     this.browser = browser;
@@ -55,20 +58,53 @@ export class Tracker {
     });
   }
 
-  async start(): Promise<void> {
-    if (this.started) return;
+  start(): Promise<void> {
+    if (this.started) {
+      return this.readyPromise ?? Promise.resolve();
+    }
     this.started = true;
 
-    await this.state.load();
-    this.queue.setAll(this.state.notifyFailList);
+    // MV3 要求在首个 await 前同步注册顶层事件监听器，避免冷启动丢事件
+    this.browser.tabs.onActivated.addListener((info) => this.runWhenReady(() => void this.handleTabActivated(info)));
+    this.browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) =>
+      this.runWhenReady(() => this.handleTabUpdated(tabId, changeInfo, tab)),
+    );
+    this.browser.windows.onFocusChanged.addListener((windowId) =>
+      this.runWhenReady(() => void this.handleWindowFocusChanged(windowId)),
+    );
 
-    // SW 重启后非持久化态重置，等首次事件自纠
-    // isWindowFocused 默认 false，必须收到焦点事件才计时
-    // isPageVisible 默认 true，idle 兜底防误算
+    if (this.browser.webNavigation?.onHistoryStateUpdated) {
+      this.browser.webNavigation.onHistoryStateUpdated.addListener((details) =>
+        this.runWhenReady(() => this.handleHistoryStateUpdated(details)),
+      );
+    }
+
+    this.browser.runtime.onSuspend.addListener(() => this.handleSuspend());
+
+    this.setupIdleListener();
+    this.setupMessageListener();
+
+    this.readyPromise = this.initAsync();
+    return this.readyPromise;
+  }
+
+  private runWhenReady(fn: () => void): void {
+    if (this.initialized) {
+      fn();
+    } else {
+      void this.readyPromise?.then(() => fn());
+    }
+  }
+
+  private async initAsync(): Promise<void> {
+    // SW 重启后非持久化态重置，等首次事件或 probeInitialState 自纠
     this.isPageVisible = true;
     this.isWindowFocused = false;
     this.isUserIdle = false;
     this.idleEventReceived = false;
+
+    await this.state.load();
+    this.queue.setAll(this.state.notifyFailList);
 
     try {
       const win = await this.browser.windows.getCurrent();
@@ -83,21 +119,24 @@ export class Tracker {
     this.browser.alarms.create('save', { periodInMinutes: CONFIG.SAVE_INTERVAL_MIN });
     this.browser.alarms.create('renotify', { periodInMinutes: CONFIG.RENOTIFY_INTERVAL_MIN });
 
-    this.browser.tabs.onActivated.addListener((info) => this.handleTabActivated(info));
-    this.browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => this.handleTabUpdated(tabId, changeInfo, tab));
-    this.browser.windows.onFocusChanged.addListener((windowId) => this.handleWindowFocusChanged(windowId));
-
-    if (this.browser.webNavigation?.onHistoryStateUpdated) {
-      this.browser.webNavigation.onHistoryStateUpdated.addListener((details) => this.handleHistoryStateUpdated(details));
-    }
-
-    this.browser.runtime.onSuspend.addListener(() => this.handleSuspend());
-
-    this.setupIdleListener();
-    this.setupMessageListener();
+    this.startPeriodicSaveTimer();
 
     // SW 冷启动时主动探测一次焦点和 idle，否则没事件进来 doPeriodicSave 会持续累加
     await this.probeInitialState();
+  }
+
+  private startPeriodicSaveTimer(): void {
+    this.stopPeriodicSaveTimer();
+    this.periodicSaveTimer = setInterval(() => {
+      void this.doPeriodicSave();
+    }, CONFIG.PERIODIC_SAVE_MS);
+  }
+
+  private stopPeriodicSaveTimer(): void {
+    if (this.periodicSaveTimer !== null) {
+      clearInterval(this.periodicSaveTimer);
+      this.periodicSaveTimer = null;
+    }
   }
 
   private async probeInitialState(): Promise<void> {
@@ -120,11 +159,15 @@ export class Tracker {
       if (win) {
         this.currentWindowId = win.id;
         this.isWindowFocused = !!win.focused;
-        // 前台时重置 startTime，后台时保持
-        if (this.isWindowFocused && this.state.activePage?.url) {
-          this.state.activePage.startTime = Date.now();
-          this.lastSavedTime = 0;
-          this.state.save();
+        if (!this.isWindowFocused) {
+          if (this.state.activePage) {
+            this.state.activePage = null;
+            this.lastSavedTime = 0;
+            this.state.save();
+          }
+        } else if (!this.state.isSleep && !this.isUserIdle) {
+          // 保留 state.load() 校验通过的近期 startTime，并确保当前活跃标签页已纳入追踪
+          await this.validateActivePage();
         }
       }
     } catch {
@@ -148,7 +191,7 @@ export class Tracker {
 
     this.browser.idle.onStateChanged.addListener((state) => {
       this.idleEventReceived = true;
-      this.handleIdleStateChanged(state);
+      this.runWhenReady(() => this.handleIdleStateChanged(state));
     });
   }
 
@@ -190,7 +233,9 @@ export class Tracker {
 
     addMessageListener((message, sender) => {
       if (message.type === 'visibility' && message.state) {
-        this.handleVisibilityChange(sender.tab?.id, message.state as 'visible' | 'hidden', message.url);
+        this.runWhenReady(() =>
+          this.handleVisibilityChange(sender.tab?.id, message.state as 'visible' | 'hidden', message.url),
+        );
       }
     });
   }
@@ -204,7 +249,9 @@ export class Tracker {
       this.saveActivePageDuration();
     } else if (state === 'visible' && !this.isPageVisible) {
       this.isPageVisible = true;
-      this.resumeActivePage();
+      if (this.isWindowFocused && !this.state.isSleep) {
+        this.resumeActivePage();
+      }
     }
   }
 
@@ -283,7 +330,7 @@ export class Tracker {
     const maxAttempts = 50;
     let sentCount = 0;
 
-    while (!this.queue.isEmpty() && this.connection.getStatus() === 'connected' && attempts < maxAttempts) {
+    while (!this.queue.isEmpty() && this.connection.isOpen() && attempts < maxAttempts) {
       attempts++;
       const item = this.queue.peek();
       if (!item) break;
@@ -314,10 +361,13 @@ export class Tracker {
   private handleWake(): void {
     this.state.isSleep = false;
     this.state.save();
-    this.validateActivePage();
+    if (this.isWindowFocused) {
+      void this.validateActivePage();
+    }
   }
 
   private handleSuspend(): void {
+    this.stopPeriodicSaveTimer();
     this.saveActivePage();
     this.connection.disconnect();
   }
@@ -328,8 +378,7 @@ export class Tracker {
         this.doHeartbeat();
         break;
       case 'save':
-        this.doPeriodicSave();
-        break;
+        return this.doPeriodicSave();
       case 'renotify':
         this.doRenotify();
         break;
@@ -338,14 +387,19 @@ export class Tracker {
   }
 
   private doHeartbeat(): void {
-    const status = this.connection.getStatus();
+    // WebSocket 仍处于打开状态（无论桌面端是否 sleep），只发送 ping 保活以等待 wake 广播
+    if (this.connection.isOpen()) {
+      this.state.reconnectFail = 0;
+      this.connection.send('ping');
+      return;
+    }
 
-    // sleep 模式下也尝试重连
-    if (status === 'sleep') {
+    // 断开状态：连续失败达到阈值后降频重连（每 10 次心跳尝试一次），不污染桌面端 sleep 状态
+    if (this.state.reconnectFail >= CONFIG.RECONNECT_FAIL_SLEEP) {
       if (this.state.reconnectFail >= 1000) {
-        this.state.reconnectFail = 0;
+        this.state.reconnectFail = CONFIG.RECONNECT_FAIL_SLEEP;
       }
-      if (this.state.reconnectFail % 10 === 0) {
+      if ((this.state.reconnectFail - CONFIG.RECONNECT_FAIL_SLEEP) % 10 === 0) {
         this.connection.connect();
       }
       this.state.reconnectFail++;
@@ -353,50 +407,85 @@ export class Tracker {
       return;
     }
 
-    if (status !== 'connected') {
-      this.state.reconnectFail++;
-      this.connection.connect();
-      if (this.state.reconnectFail >= CONFIG.RECONNECT_FAIL_SLEEP && !this.state.isSleep) {
-        this.state.isSleep = true;
-        console.warn('[Taix] 重连失败次数达到阈值，进入 sleep 模式');
-        this.state.save();
-      }
-      return;
-    }
-
-    // 连接成功后重置计数器
-    this.state.reconnectFail = 0;
-    this.connection.send('ping');
+    this.state.reconnectFail++;
+    this.connection.connect();
+    this.state.save();
   }
 
-  private doPeriodicSave(): void {
+  private async doPeriodicSave(): Promise<void> {
     if (!this.initialized) return; // 初始化未完成，不计时
-    if (!this.state.activePage?.url) return;
-    if (!this.isPageVisible) return;
-    if (!this.isWindowFocused) return;
-    if (this.isUserIdle) return;
+    if (this.isSavingPeriodic) return;
+    if (this.isUserIdle || this.state.isSleep) return;
 
-    const now = Date.now();
-    const startTime = this.state.activePage.startTime;
-    const duration = this.computeTrustedDuration(startTime, now);
-    // 始终前推 startTime，本段被丢弃也别让下一轮再算同样的巨值
-    this.state.activePage.startTime = now;
-    this.lastSavedTime = now;
+    this.isSavingPeriodic = true;
+    try {
+      // Windows 上切换到管理员权限程序（游戏/系统工具）时 onFocusChanged 偶发漏发 WINDOW_ID_NONE，
+      // 每次定期落盘前实时核验浏览器窗口的真实焦点状态，双向自愈
+      try {
+        const win = await this.browser.windows.getLastFocused();
+        const actuallyFocused = !!(win && win.focused);
 
-    if (duration <= 0) {
+        if (!actuallyFocused) {
+          if (this.isWindowFocused || this.state.activePage) {
+            this.isWindowFocused = false;
+            this.state.activePage = null;
+            this.lastSavedTime = 0;
+            this.state.save();
+          }
+          return;
+        }
+
+        if (!this.isWindowFocused) {
+          if (win.type === 'normal' || win.type === 'popup') {
+            this.currentWindowId = win.id;
+            this.isWindowFocused = true;
+            this.isPageVisible = true;
+            await this.validateActivePage();
+          }
+          return;
+        }
+      } catch {
+        // ignore
+      }
+
+      if (!this.state.activePage?.url) return;
+      if (!this.isPageVisible) return;
+      if (!this.isWindowFocused) return;
+      if (this.isUserIdle) return;
+      if (this.state.isSleep) return;
+
+      const now = Date.now();
+      const startTime = this.state.activePage.startTime;
+      const raw = Math.floor((now - startTime) / 1000);
+      if (raw <= 0) return;
+
+      if (raw > CONFIG.MAX_SAVE_STEP_SECS) {
+        console.warn('[Taix] 时间跨度异常，丢弃本段', {
+          rawSecs: raw,
+          cap: CONFIG.MAX_SAVE_STEP_SECS,
+        });
+        this.state.activePage.startTime = now;
+        this.lastSavedTime = now;
+        this.state.save();
+        return;
+      }
+
+      // 按整秒前推 startTime，保留不足 1 秒的余量避免频繁触发时产生舍入流失
+      this.state.activePage.startTime = startTime + raw * 1000;
+      this.lastSavedTime = now;
+
+      this.notifyTai({
+        Url: this.state.activePage.url,
+        Title: this.state.activePage.title,
+        Icon: this.state.activePage.icon,
+        Duration: raw,
+        ActiveTime: Math.floor(startTime / 1000),
+      });
+
       this.state.save();
-      return;
+    } finally {
+      this.isSavingPeriodic = false;
     }
-
-    this.notifyTai({
-      Url: this.state.activePage.url,
-      Title: this.state.activePage.title,
-      Icon: this.state.activePage.icon,
-      Duration: duration,
-      ActiveTime: Math.floor(startTime / 1000),
-    });
-
-    this.state.save();
   }
 
   private doRenotify(): void {
@@ -409,7 +498,7 @@ export class Tracker {
       // currentWindowId 不重置，回切时 onFocusChanged 能识别同一窗口
       if (this.isWindowFocused) {
         this.isWindowFocused = false;
-        this.saveActivePageDuration();
+        this.saveActivePage();
       }
       return;
     }
@@ -445,6 +534,7 @@ export class Tracker {
 
   private async handleTabActivated(info: { tabId: number; windowId: number }): Promise<void> {
     if (info.windowId !== this.currentWindowId) return;
+    if (!this.isWindowFocused) return;
 
     this.isPageVisible = true;
 
@@ -460,10 +550,12 @@ export class Tracker {
   }
 
   private handleTabUpdated(_tabId: number, changeInfo: { status?: string; url?: string }, tab: TabInfo): void {
+    if (!this.isWindowFocused) return;
     if (tab.windowId !== this.currentWindowId) return;
     if (!tab.active) return;
 
     if (changeInfo.status === 'loading' && changeInfo.url) {
+      if (this.state.isSleep) return;
       this.saveActivePage();
       this.setActive(tab);
     } else if (changeInfo.status === 'complete') {
@@ -472,6 +564,7 @@ export class Tracker {
   }
 
   private handleHistoryStateUpdated(details: { tabId: number; frameId: number; url: string }): void {
+    if (!this.isWindowFocused) return;
     if (details.frameId !== 0) return;
     if (!details.url) return;
 
@@ -481,10 +574,12 @@ export class Tracker {
     this.urlChangeDebounceTimer = setTimeout(async () => {
       this.urlChangeDebounceTimer = null;
       try {
+        if (!this.isWindowFocused || this.state.isSleep) return;
         const tab = await this.browser.tabs.get(tabId);
         if (!tab) return;
         if (tab.windowId !== this.currentWindowId) return;
         if (!tab.active) return;
+        if (!this.isWindowFocused || this.state.isSleep) return;
         this.saveActivePage();
         this.onActivePage(tab);
       } catch {
@@ -511,6 +606,7 @@ export class Tracker {
         this.saveActivePage();
         this.setActive(tab);
       } else {
+        this.isPageVisible = true;
         if (this.state.activePage.title !== (tab.title || '')) this.state.activePage.title = tab.title || '';
         if (this.state.activePage.icon !== (tab.favIconUrl || '')) this.state.activePage.icon = tab.favIconUrl || '';
         this.state.save();

@@ -1,5 +1,8 @@
 export const CONFIG = {
   WS_URL: 'ws://127.0.0.1:8908/TaiWebSentry',
+  // Chrome MV3 SW 空闲 30s 即回收，WebSocket 保活与定期保存需严格 < 30s
+  WS_KEEPALIVE_MS: 20_000,
+  PERIODIC_SAVE_MS: 20_000,
   HEARTBEAT_INTERVAL_MIN: 0.5,
   SAVE_INTERVAL_MIN: 0.5,
   RENOTIFY_INTERVAL_MIN: 0.5,
